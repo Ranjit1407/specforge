@@ -4,9 +4,12 @@ import os
 import re
 import zipfile
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 
 from docx import Document
+from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
 from pypdf import PdfReader
 
 from .models import SourceFile
@@ -15,7 +18,7 @@ log = logging.getLogger(__name__)
 # pypdf logs low-level parse warnings; a file that really fails is reported as failed instead.
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 
-SUPPORTED = {".pdf": "PDF", ".docx": "Word", ".md": "Markdown", ".txt": "Text"}
+SUPPORTED = {".pdf": "PDF", ".docx": "Word", ".xlsx": "Excel", ".md": "Markdown", ".txt": "Text"}
 # content: identical files are processed once. path: only the same file reached twice is.
 DEDUP_POLICIES = ("content", "path")
 
@@ -99,6 +102,14 @@ def _check(path: Path, suffix: str) -> tuple[str | None, str | None]:
                     return "not a valid Word (.docx) file", None
         except zipfile.BadZipFile:
             return "not a valid Word (.docx) file", None
+    if suffix == ".xlsx":
+        # Password-protected workbooks are not zip files, so they fail here too.
+        try:
+            with zipfile.ZipFile(path) as z:
+                if "xl/workbook.xml" not in z.namelist():
+                    return "not a valid Excel (.xlsx) file", None
+        except zipfile.BadZipFile:
+            return "not a valid Excel (.xlsx) file, or password-protected", None
     if suffix in (".md", ".txt") and b"\x00" in head:
         return "binary content, not a text file", None
     return None, digest.hexdigest()
@@ -168,7 +179,52 @@ def _read(path: Path) -> list[tuple[int | None, str]]:
         for table in doc.tables:
             parts += [" | ".join(cell.text.strip() for cell in row.cells) for row in table.rows]
         return [(None, "\n\n".join(parts))]
+    if suffix == ".xlsx":
+        return _read_xlsx(path)
     return [(None, path.read_text(encoding="utf-8", errors="replace"))]
+
+
+def _cell(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M" if value.hour or value.minute else "%Y-%m-%d")
+    if isinstance(value, date):
+        return value.isoformat()
+    return " ".join(str(value).split())
+
+
+def _read_xlsx(path: Path) -> list[tuple[int | None, str]]:
+    """One text block per sheet. The first non-empty row is the header, and every later row becomes
+    a paragraph such as "Requirements, row 5: ID: R-01; Title: Login", so each passage keeps its
+    sheet, row and column names wherever the text is split."""
+    # data_only reads the cached result of formulas instead of the formula text.
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        sheets = []
+        for ws in wb.worksheets:
+            header: list[str] | None = None
+            rows = []
+            for row_no, row in enumerate(ws.iter_rows(values_only=True), 1):
+                values = [_cell(v) for v in row]
+                if not any(values):
+                    continue
+                if header is None:
+                    header = values
+                    continue
+                pairs = [f"{header[i] if i < len(header) and header[i] else get_column_letter(i + 1)}: {v}"
+                         for i, v in enumerate(values) if v]
+                rows.append(f"{ws.title}, row {row_no}: " + "; ".join(pairs))
+            if header and not rows:
+                # A sheet with a single row (a list or a note) has no header to pair with.
+                rows.append(f"{ws.title}: " + "; ".join(v for v in header if v))
+            if rows:
+                sheets.append((None, "\n\n".join(rows)))
+        return sheets
+    finally:
+        wb.close()
 
 
 def _split(text: str, size: int, overlap: int) -> list[str]:

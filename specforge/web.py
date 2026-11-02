@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import json
 import logging
 import re
@@ -14,7 +15,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 
 from . import __version__
-from .config import Settings
+from .config import LLM_MODES, Settings
 from .ingest import SUPPORTED, is_hidden
 from .llm import Cancelled, LLMError
 from .pipeline import STAGES, build_frd
@@ -32,6 +33,7 @@ DOWNLOADS = {
     "docx": ("FRD.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
     "md": ("FRD.md", "text/markdown; charset=utf-8"),
     "json": ("frd.json", "application/json"),
+    "full": ("FRD_full.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
 }
 
 
@@ -41,6 +43,7 @@ class Job:
     title: str
     files: list[str]
     prepared_by: str = ""
+    llm_mode: str = "normal"
     status: str = "queued"  # queued | running | done | error | cancelled
     stage: int = 0
     error: str | None = None
@@ -56,16 +59,19 @@ class Job:
         self.events.append({**event, "t": time.time()})
 
 
+# The job whose code is running; the pipeline copies it into the threads that send model requests.
+current_job: contextvars.ContextVar[str | None] = contextvars.ContextVar("current_job", default=None)
+
+
 class JobLogHandler(logging.Handler):
-    """Copies log records from one job's worker thread into that job's event stream."""
+    """Copies log records from one job, whichever of its threads logged them, into that job's event stream."""
 
     def __init__(self, job: Job):
         super().__init__(logging.INFO)
         self.job = job
-        self.thread_id = threading.get_ident()
 
     def emit(self, record: logging.LogRecord) -> None:
-        if record.thread != self.thread_id or self.job.cancel.is_set():
+        if current_job.get() != self.job.id or self.job.cancel.is_set():
             return
         if stage := getattr(record, "stage", None):
             self.job.stage = stage
@@ -85,6 +91,7 @@ TERMINAL = ("done", "error", "cancelled")
 def _run(job: Job) -> None:
     if job.cancel.is_set():
         return
+    current_job.set(job.id)
     handler = JobLogHandler(job)
     logging.getLogger("specforge").addHandler(handler)
     job.status = "running"
@@ -92,7 +99,8 @@ def _run(job: Job) -> None:
     try:
         # Top-level uploads are passed one by one so a dropped folder keeps its own name in file paths.
         inputs = sorted((RUNS / job.id / "inputs").iterdir())
-        build_frd(inputs, job.out_dir, Settings(), job.title or None, job.cancel, job.prepared_by or None)
+        build_frd(inputs, job.out_dir, Settings(llm_mode=job.llm_mode), job.title or None, job.cancel,
+                  job.prepared_by or None)
         job.status = "done"
     except Cancelled:
         log.info("Job %s stopped by the user", job.id)
@@ -166,9 +174,11 @@ def config() -> dict:
 
 @app.post("/api/jobs", status_code=201)
 async def create_job(files: list[UploadFile] = File(...), paths: list[str] = Form([]),
-                     title: str = Form(""), prepared_by: str = Form("")) -> dict:
+                     title: str = Form(""), prepared_by: str = Form(""), llm_mode: str = Form("normal")) -> dict:
     """Accepts individual files and whole folders. `paths` carries each file's relative path
     (for example "Specs/Billing/rules.pdf"), in the same order as `files`."""
+    if llm_mode not in LLM_MODES:
+        raise HTTPException(400, "Choose the normal or Ollama-only LLM mode.")
     if len(files) > MAX_FILES:
         raise HTTPException(400, f"Upload at most {MAX_FILES} files.")
     if paths and len(paths) != len(files):
@@ -202,7 +212,8 @@ async def create_job(files: list[UploadFile] = File(...), paths: list[str] = For
         shutil.rmtree(RUNS / job_id, ignore_errors=True)
         raise
 
-    job = Job(id=job_id, title=title.strip()[:120], files=names, prepared_by=prepared_by.strip()[:120])
+    job = Job(id=job_id, title=title.strip()[:120], files=names, prepared_by=prepared_by.strip()[:120],
+              llm_mode=llm_mode)
     jobs[job_id] = job
     ahead = sum(j.status in ("queued", "running") for j in jobs.values()) - 1
     job.emit(type="status", status="queued", ahead=ahead)
@@ -218,6 +229,7 @@ def get_job(job_id: str) -> dict:
     if job.status == "done":
         result["frd"] = json.loads((job.out_dir / "frd.json").read_text(encoding="utf-8"))
         result["preview"] = (job.out_dir / "preview.html").read_text(encoding="utf-8")
+        result["full"] = (job.out_dir / "FRD_full.docx").exists()
     return result
 
 
@@ -262,6 +274,8 @@ def download(job_id: str, fmt: str) -> FileResponse:
     if job.status != "done":
         raise HTTPException(409, "The FRD is not ready yet.")
     filename, media_type = DOWNLOADS[fmt]
+    if not (job.out_dir / filename).exists():
+        raise HTTPException(404, "This run has no such file.")
     stem = re.sub(r"[^\w\-]+", "-", job.title or "FRD").strip("-") or "FRD"
     download_name = filename if stem == "FRD" else f"{stem}-{filename}"
     return FileResponse(job.out_dir / filename, media_type=media_type, filename=download_name)

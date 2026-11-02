@@ -124,6 +124,7 @@
   .ftype { flex: none; width: 40px; height: 40px; border-radius: 8px; display: grid; place-items: center; font: 700 10.5px/1 var(--font); letter-spacing: .03em; }
   .ftype.pdf { background: var(--error-soft); color: var(--error); }
   .ftype.docx { background: var(--primary-soft); color: var(--primary); }
+  .ftype.xlsx { background: color-mix(in srgb, var(--success) 14%, transparent); color: var(--success); }
   .ftype.md, .ftype.txt { background: var(--teal-soft); color: var(--teal); }
   .file-meta { flex: 1; min-width: 0; }
   .file-name { font-weight: 500; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -139,6 +140,13 @@
   .input:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
   .form-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--border); }
   .form-actions .muted { font-size: 13.5px; }
+  .llm-choice { border: 0; padding: 0; margin-left: 0; margin-right: 0; min-width: 0; }
+  .llm-choice .field-label { padding: 0; }
+  .option { display: flex; align-items: flex-start; gap: 10px; margin-top: 8px; padding: 12px 14px; border: 1px solid var(--border-strong);
+            border-radius: 8px; background: var(--surface); font-size: 14px; cursor: pointer; }
+  .option:has(input:checked) { border-color: var(--primary); background: var(--primary-soft); }
+  .option input { margin-top: 3px; accent-color: var(--primary); }
+  .option strong { font-weight: 600; margin-right: 4px; }
 
   .guide { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px; align-self: start; }
   .guide h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 600; margin-bottom: 12px; }
@@ -314,6 +322,18 @@
             <span class="field-label">Prepared by <span>(optional)</span></span>
             <input class="input" type="text" id="prepared-by" maxlength="120" placeholder="Name shown as the document's author" autocomplete="name">
           </label>
+
+          <fieldset class="field llm-choice">
+            <legend class="field-label">Which LLM should write the FRD?</legend>
+            <label class="option">
+              <input type="radio" name="llm-mode" value="normal" checked>
+              <span><strong>Normal</strong> OpenRouter models first, with the local Ollama model if they fail</span>
+            </label>
+            <label class="option">
+              <input type="radio" name="llm-mode" value="ollama">
+              <span><strong>Ollama only</strong> the local Ollama model for every request, no OpenRouter calls</span>
+            </label>
+          </fieldset>
 
           <div class="form-actions">
             <button class="btn primary lg" id="generate" type="button" disabled>Generate FRD</button>
@@ -574,6 +594,7 @@
     }
     form.append("title", title);
     form.append("prepared_by", $("prepared-by").value.trim());
+    form.append("llm_mode", document.querySelector('input[name="llm-mode"]:checked').value);
     try {
       const { id } = await api("/api/jobs", { method: "POST", body: form });
       startJob(id, Date.now() / 1000, title, state.files.map((f) => f.path));
@@ -795,7 +816,8 @@
 
     const link = (fmt, label, primary) => el("a", { class: `btn${primary ? " primary" : ""}`, href: `/api/jobs/${job.id}/download/${fmt}`, download: true }, label);
     $("downloads").replaceChildren(
-      link("docx", "Download Word", true), link("md", "Markdown"), link("json", "JSON"),
+      link("docx", "Download Word", true), ...(job.full ? [link("full", "Full Word (uncondensed)")] : []),
+      link("md", "Markdown"), link("json", "JSON"),
       el("button", { class: "btn", type: "button", onclick: reset }, "New FRD"));
 
     const kpi = (value, label, cls = "") => el("div", { class: `kpi ${cls}` }, el("b", {}, value), el("span", {}, label));

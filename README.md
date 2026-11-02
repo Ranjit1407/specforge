@@ -40,7 +40,7 @@ SpecForge has two front ends over the same pipeline: a command-line tool and a l
 
 ## 2. Key Features
 
-- **Any input shape**: a single file, several files, folders and nested subfolders (`.pdf`, `.docx`, `.md`, `.txt`), from the web UI or the CLI, with validation, deduplication and a per-file status report.
+- **Any input shape**: a single file, several files, folders and nested subfolders (`.pdf`, `.docx`, `.xlsx`, `.md`, `.txt`), from the web UI or the CLI, with validation, deduplication and a per-file status report.
 - **Enterprise FRD template**: a 21-section document covering document information, sign-off authority, team contacts, revision history, objective, overview and scope, end-user roles, the functional requirements summary, role-based access requirements, detailed use cases, the access matrix, assumptions and dependencies, status and priority definitions, non-functional, integration and UI requirements, open questions, the traceability matrix, acceptance criteria and sign-off. See [The FRD template](#the-frd-template).
 - **Ten-agent pipeline**: reader, scope analyst, specification analyst, per-module requirements extractor, coverage sweep, reviewer, refiner, access analyst, use case writer and writer.
 - **Grounded and traceable**: every requirement cites the source passages it came from, and the FRD ends with a traceability matrix.
@@ -59,7 +59,7 @@ SpecForge has two front ends over the same pipeline: a command-line tool and a l
 | Backend | Python 3.11+, FastAPI and Uvicorn (web); argparse and Rich (CLI) |
 | Database | None. Caches, uploads and outputs are plain files under `.cache/`, `runs/` and `output/` |
 | AI / ML | OpenRouter free models through the OpenAI SDK; Ollama for local models; fastembed with `BAAI/bge-small-en-v1.5` embeddings; rank-bm25; Pydantic for validating every model reply |
-| APIs / Integrations | OpenRouter API, Ollama HTTP API; pypdf and python-docx for reading inputs and writing `FRD.docx` |
+| APIs / Integrations | OpenRouter API, Ollama HTTP API; pypdf, python-docx and openpyxl for reading inputs; python-docx for writing `FRD.docx` |
 | Testing | No automated test suite yet; `python -m specforge.prompts check`, `--check` runs and manual end-to-end runs (see [Testing](#12-testing)) |
 | Deployment | Runs locally on Windows, macOS or Linux; no hosted deployment |
 
@@ -95,7 +95,7 @@ How the parts interact:
 - **Entry points.** The CLI (`python -m specforge`) and the web server (`python -m specforge.web`) both call the same pipeline, so the same inputs give the same results. The web server queues jobs and runs one at a time.
 - **Ingest and retrieval.** Every input file is validated, deduplicated and split into passages with IDs such as `D2-001`. The passages are indexed for keyword (BM25) and embedding search.
 - **Agents.** Each agent fills a versioned prompt from `prompts/`, sends it through the LLM client and gets back JSON that is validated with Pydantic.
-- **LLM client.** It checks the on-disk cache first, then tries the OpenRouter models in order, then the local Ollama model. It backs off on rate limits and asks the model to repair invalid JSON.
+- **LLM client.** It checks the on-disk cache first, then tries the OpenRouter models in order, then the local Ollama model. It sends up to `PARALLEL_CALLS` requests at once (3 by default): the per-module extraction, every batch of a stage, scope with specification, and access rules with use cases and the summary all run together, while results are merged in a fixed order so the document does not depend on timing. A rate-limited model is skipped for 60 seconds. It backs off when every model fails and asks the model to repair invalid JSON.
 - **Renderer.** Code, not the model, builds the template: section order, numbering, IDs, tables, priority definitions and traceability status. The same content is written as Word, Markdown, JSON and the web preview.
 
 Techniques used:
@@ -255,6 +255,9 @@ python -m specforge project-docs/ --check                     # validate and lis
 | `--top-k N` | Passages retrieved per search query (default 6) |
 | `--no-dense` | Keyword (BM25) retrieval only; skips the embedding model download |
 | `--no-cache` | Ignore cached model replies |
+| `--parallel N` | Model requests sent at the same time (default `PARALLEL_CALLS`, or 3); `1` sends them one by one |
+| `--max-pages N` | Condense `FRD.docx` to about N pages, keeping every requirement; the uncondensed document goes to `FRD_full.docx` (default `100`; `0` for no limit). See [Outputs](#outputs) |
+| `--llm normal\|ollama` | `normal`: OpenRouter models with the Ollama fallback. `ollama`: local Ollama model only. In a terminal the run asks which to use before generating; without a terminal it uses `normal` unless this option is given |
 
 Run `python -m specforge --help` for the full option list.
 
@@ -263,7 +266,7 @@ Run `python -m specforge --help` for the full option list.
 Every file found gets a record with its relative path (for example `project-docs/specs/api.txt`), type, size and status:
 
 - **processed**: read and indexed. It gets a reference such as `D3` that requirements cite.
-- **skipped**: unsupported type (supported: `.pdf`, `.docx`, `.md`, `.txt`). It is ignored with a warning.
+- **skipped**: unsupported type (supported: `.pdf`, `.docx`, `.xlsx`, `.md`, `.txt`). It is ignored with a warning.
 - **duplicate**: same content as another file, or the same file listed twice.
 - **failed**: could not be used (empty, unreadable, corrupt, password-protected, or a PDF with no text layer). The rest of the files are still processed.
 
@@ -272,6 +275,18 @@ Hidden files and folders (`.git`, `.DS_Store`) and Office lock files (`~$name.do
 ### Outputs
 
 Each run writes `FRD.docx`, `FRD.md`, `frd.json` and `preview.html`, plus `steps/*.json` with every stage's intermediate result, to the output folder (`output/` for the CLI, `runs/<job-id>/output/` for the web UI).
+
+`FRD.docx` is kept to about 100 pages (`--max-pages`). When the full document would be longer, it is condensed step by step, stopping as soon as it fits:
+
+1. A compact layout: narrower margins and 9 pt tables.
+2. Sources cited as excerpt ID and page; Appendix A maps each document ID to its file.
+3. Each fact stated once: acceptance criteria in section 20, source references in section 19.
+4. Use case fields run together instead of one label and list per field.
+5. One table row per use case: user story, roles, expected result and requirements.
+6. Use cases listed by name, roles and the requirements they cover.
+7. 8 pt tables.
+
+Every requirement, access rule, acceptance criterion and open question stays in at every step. A note under the title says what was condensed, and the uncondensed document is written next to it as `FRD_full.docx` (the web UI offers it as "Full Word"). The page count is an estimate made without Word, and errs on the long side.
 
 ### The FRD template
 
@@ -317,6 +332,7 @@ Settings are read from `.env` in the project root. `.env` is git-ignored; `.env.
 | `FALLBACK_MODEL` | Comma-separated OpenRouter model IDs tried in order when the primary fails or is rate-limited | No |
 | `OLLAMA_URL` | Ollama server address (default `http://localhost:11434`) | No |
 | `OLLAMA_NUM_CTX` | Largest context window SpecForge asks Ollama for, in tokens (default `32768`) | No |
+| `PARALLEL_CALLS` | Model requests sent at the same time (default `3`). Free-tier rate limits make more than 3 or 4 slower, not faster | No |
 
 Example (placeholder key):
 
@@ -348,6 +364,7 @@ How the fallback works:
 - With no `OPENROUTER_API_KEY` at all, every request goes to Ollama.
 - Local replies use Ollama's JSON mode and a context window sized to each prompt, up to `OLLAMA_NUM_CTX`. A prompt too large for that window is not sent, because Ollama would silently cut off its beginning (the instructions). That can happen with very large document sets; raise `OLLAMA_NUM_CTX` if the model and your memory allow it.
 - The Stop button also stops a local generation, so a stopped run does not keep the model busy.
+- The local model gets one request at a time, even while OpenRouter requests run in parallel, and `--llm ollama` runs every step one by one.
 - The log and the run summary name the model that answered each request, for example `ollama:qwen2.5:7b answered in 40s`.
 
 A 7B local model is slower and less thorough than the large hosted models. Expect a full run to take longer, and review its output with that in mind.
@@ -426,10 +443,11 @@ No screenshots or demo recording have been added yet. To see SpecForge working, 
 - The web server keeps jobs in memory, so the job list resets on restart (results stay under `runs/`).
 - The web UI has no authentication and runs one job at a time.
 - Scanned PDFs without a text layer cannot be read; OCR them first.
-- Only `.pdf`, `.docx`, `.md` and `.txt` inputs are supported.
+- Only `.pdf`, `.docx`, `.xlsx`, `.md` and `.txt` inputs are supported. Older `.xls` workbooks must be saved as `.xlsx` first, and password-protected workbooks cannot be read. Excel formulas are read as the value Excel last calculated.
 - The embedding model and stop-word list are English, so retrieval works best on English documents.
 - Very large document sets can exceed the Ollama context window; those prompts are not sent to the local model.
 - A 7B local model is slower and less thorough than the hosted models.
+- The page limit cannot drop requirements, so an FRD with several hundred of them can still exceed it after every condensing step; the run then logs a warning with the estimated length.
 
 ## 16. Future Enhancements
 

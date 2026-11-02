@@ -1,3 +1,4 @@
+import contextvars
 import hashlib
 import json
 import logging
@@ -7,8 +8,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Callable, Iterable, TypeVar
 
 import openai
 from openai import OpenAI
@@ -19,6 +21,10 @@ from .config import Settings
 
 log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
+X = TypeVar("X")
+Y = TypeVar("Y")
+# A rate-limited model is skipped for this long, so later requests go straight to a model that answers.
+COOLDOWN = 60.0
 
 
 class LLMError(RuntimeError):
@@ -55,12 +61,16 @@ class LLM:
 
     def __init__(self, settings: Settings, cancel: threading.Event | None = None):
         self.local_models = settings.ollama_models
-        if not settings.api_key and not self.local_models:
+        local_only = settings.llm_mode == "ollama"
+        if local_only and not self.local_models:
+            raise LLMError("OLLAMA_MODEL is not set; add a local model to .env to generate with Ollama only")
+        if not local_only and not settings.api_key and not self.local_models:
             raise LLMError("OPENROUTER_API_KEY is not set; copy .env.example to .env and fill it in "
                            "(or set OLLAMA_MODEL to run on local models only)")
+        remote = not local_only and bool(settings.api_key)
         self.client = OpenAI(base_url=settings.base_url, api_key=settings.api_key, timeout=settings.request_timeout,
-                             max_retries=0, default_headers={"X-Title": "SpecForge"}) if settings.api_key else None
-        self.models = settings.models if settings.api_key else []
+                             max_retries=0, default_headers={"X-Title": "SpecForge"}) if remote else None
+        self.models = settings.models if remote else []
         self.remote_available = bool(self.models)
         self.ollama_url = settings.ollama_url
         self.ollama_num_ctx = settings.ollama_num_ctx
@@ -70,6 +80,34 @@ class LLM:
         self.cache: Path | None = settings.cache_dir / "llm" if settings.use_cache else None
         self.cancel = cancel
         self.calls = 0
+        # Requests run on up to `parallel_calls` threads; a local model answers one request at a time.
+        self.workers = 1 if local_only else max(1, settings.parallel_calls)
+        self._slots = threading.BoundedSemaphore(self.workers)
+        self._local = threading.Lock()
+        self._lock = threading.Lock()
+        self._cooldown: dict[str, float] = {}
+
+    def map(self, fn: Callable[[X], Y], items: Iterable[X]) -> list[Y]:
+        """Runs `fn` over `items` concurrently; results keep the order of `items`. The number of requests in
+        flight stays within `parallel_calls` however the calls are nested."""
+        items = list(items)
+        if self.workers == 1 or len(items) < 2:
+            return [fn(item) for item in items]
+        with ThreadPoolExecutor(min(len(items), self.workers)) as pool:
+            # Each task runs in a copy of the caller's context, so per-job logging follows it into the thread.
+            futures = [pool.submit(contextvars.copy_context().run, fn, item) for item in items]
+            try:
+                return [f.result() for f in futures]
+            except BaseException:
+                for f in futures:
+                    f.cancel()
+                raise
+
+    def prompt_budget(self, max_tokens: int = 16000) -> int | None:
+        """Longest prompt, in characters, the local models accept; None while OpenRouter models are available."""
+        if self.remote_available or not self.local_models:
+            return None
+        return (self.ollama_num_ctx - min(max_tokens, self.ollama_max_tokens) - 512) * 3
 
     def _check_cancel(self) -> None:
         if self.cancel is not None and self.cancel.is_set():
@@ -133,14 +171,23 @@ class LLM:
             cached.write_text(result.model_dump_json(indent=2), encoding="utf-8")
         return result
 
+    def _acquire(self) -> None:
+        while not self._slots.acquire(timeout=0.25):
+            self._check_cancel()
+
     def _call(self, prompt: str, max_tokens: int, json_mode: bool = False) -> str:
         delay, last_error = 15.0, None
         for attempt in range(1, self.max_attempts + 1):
-            text, error = self._call_remote(prompt, max_tokens)
-            last_error = error or last_error
-            if text is None and self.local_models:
-                text, error = self._call_local(prompt, max_tokens, json_mode)
+            self._acquire()
+            try:
+                text, error = self._call_remote(prompt, max_tokens)
                 last_error = error or last_error
+                if text is None and self.local_models:
+                    with self._local:
+                        text, error = self._call_local(prompt, max_tokens, json_mode)
+                    last_error = error or last_error
+            finally:
+                self._slots.release()
             if text is not None:
                 return text
             if attempt < self.max_attempts:
@@ -158,6 +205,9 @@ class LLM:
         last_error = None
         for model in self.models if self.remote_available else []:
             self._check_cancel()
+            if self._cooldown.get(model, 0) > time.time():
+                last_error = last_error or LLMError(f"{model} is rate limited")
+                continue
             started = time.time()
             try:
                 resp = self._cancellable(lambda: self.client.chat.completions.create(
@@ -167,7 +217,8 @@ class LLM:
                 last_error = e
                 if self.local_models and _quota_exhausted(e):
                     return self._stop_remote("OpenRouter's daily free-model limit is used up"), e
-                log.warning(f"{model}: rate limited")
+                self._cooldown[model] = time.time() + COOLDOWN
+                log.warning(f"{model}: rate limited; skipping it for {COOLDOWN:.0f}s")
                 continue
             except (openai.APITimeoutError, openai.APIConnectionError, openai.InternalServerError) as e:
                 last_error = e
@@ -192,7 +243,8 @@ class LLM:
                 continue
             if choice.finish_reason == "length":
                 log.warning(f"{model}: reply hit max_tokens and may be truncated")
-            self.calls += 1
+            with self._lock:
+                self.calls += 1
             log.info(f"{model} answered in {time.time() - started:.0f}s")
             return text, None
         return None, last_error
@@ -246,7 +298,8 @@ class LLM:
                 continue
             if data.get("done_reason") == "length":
                 log.warning(f"ollama:{model}: reply hit num_predict and may be truncated")
-            self.calls += 1
+            with self._lock:
+                self.calls += 1
             log.info(f"ollama:{model} answered in {time.time() - started:.0f}s")
             return text, None
         return None, last_error

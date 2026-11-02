@@ -10,7 +10,7 @@ from .config import Settings
 from .ingest import SUPPORTED, InputCollection, chunk_documents, collect_inputs
 from .llm import LLM, Cancelled
 from .models import FRD, DocumentInfo, SourceFile
-from .render import build_blocks, to_docx, to_html, to_markdown
+from .render import LEVELS, build_blocks, fit_blocks, to_docx, to_html, to_markdown
 from .retriever import HybridRetriever
 
 log = logging.getLogger(__name__)
@@ -65,12 +65,13 @@ def build_frd(inputs: list[Path], out_dir: Path, settings: Settings, title: str 
     material = agents.document_reader(llm, chunks, settings)
 
     _stage(3)
-    ctx = agents.scope_analyst(llm, material, title)
+    # Scope and specification both read the whole material and do not depend on each other.
+    ctx, spec = llm.map(lambda run: run(), [lambda: agents.scope_analyst(llm, material, title),
+                                            lambda: agents.specification_analyst(llm, material, title)])
     log.info(f"{ctx.title}: modules = {', '.join(m.name for m in ctx.modules)}")
     save("1_context", ctx.model_dump())
 
     _stage(4)
-    spec = agents.specification_analyst(llm, material, ctx)
     log.info(f"{len(spec.assumptions)} assumptions, {len(spec.dependencies)} dependencies, "
              f"{len(spec.non_functional)} non-functional requirements, {len(spec.integrations)} integrations")
     save("2_specification", spec.model_dump())
@@ -95,15 +96,17 @@ def build_frd(inputs: list[Path], out_dir: Path, settings: Settings, title: str 
     save("5_refined", [r.model_dump() for r in reqs])
 
     _stage(9)
-    access = agents.access_analyst(llm, retriever, settings, ctx, reqs)
+    # Access rules, use cases and the summary each need only the refined requirements, so they run together.
+    access, use_cases, summary = llm.map(lambda run: run(), [
+        lambda: agents.access_analyst(llm, retriever, settings, ctx, reqs),
+        lambda: agents.use_case_writer(llm, retriever, ctx, spec, reqs),
+        lambda: agents.writer(llm, ctx, reqs)])
     log.info(f"{len(access.access_requirements)} access requirements, {len(access.matrix)} roles in the access matrix")
-    use_cases = agents.use_case_writer(llm, retriever, ctx, spec, reqs)
     agents.assign_ids(spec, access, use_cases, known)
     save("6_access", access.model_dump())
     save("7_use_cases", [u.model_dump() for u in use_cases])
 
     _stage(10)
-    summary = agents.writer(llm, ctx, reqs)
     open_questions = agents.collect_open_questions(ctx, spec, review, access, reqs, known)
 
     info = DocumentInfo(title=f"{ctx.title}: Functional Requirements Document",
@@ -111,9 +114,19 @@ def build_frd(inputs: list[Path], out_dir: Path, settings: Settings, title: str 
     frd = FRD(info=info, context=ctx, summary=summary, specification=spec, requirements=reqs, access=access,
               use_cases=use_cases, open_questions=open_questions,
               sources={r.doc_id: r.path for r in collection.with_status("processed")}, files=collection.records)
-    blocks = build_blocks(frd, {c.id: c.cite() for c in chunks})
+    cites = {c.id: c.cite() for c in chunks}
+    blocks, detail, pages = fit_blocks(frd, cites, settings.max_pages)
+    if settings.max_pages and pages > settings.max_pages:
+        log.warning(f"The FRD is about {pages:.0f} pages even fully condensed, over the {settings.max_pages}-page limit")
+    else:
+        log.info(f"The FRD is about {pages:.0f} pages")
     (out_dir / "FRD.md").write_text(to_markdown(blocks), encoding="utf-8")
-    to_docx(blocks, out_dir / "FRD.docx")
+    to_docx(blocks, out_dir / "FRD.docx", detail)
+    full = out_dir / "FRD_full.docx"
+    if detail != LEVELS[0]:
+        to_docx(build_blocks(frd, cites), full)
+    else:
+        full.unlink(missing_ok=True)
     (out_dir / "preview.html").write_text(to_html(blocks), encoding="utf-8")
     (out_dir / "frd.json").write_text(frd.model_dump_json(indent=2), encoding="utf-8")
 

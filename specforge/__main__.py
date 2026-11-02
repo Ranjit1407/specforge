@@ -8,7 +8,7 @@ from rich.logging import RichHandler
 from rich.table import Table
 
 from . import __version__
-from .config import Settings
+from .config import LLM_MODES, Settings
 from .ingest import DEDUP_POLICIES, SUPPORTED, InputError, chunk_documents, collect_inputs
 from .llm import LLMError
 from .pipeline import build_frd, input_summary
@@ -32,6 +32,19 @@ def _report(console: Console, records) -> None:
     if failed:
         console.print()
         _print_files(console, failed, f"Failed files ({len(failed)})")
+
+
+def _choose_llm(console: Console) -> str:
+    console.print("Which LLM should write the FRD?")
+    for number, (mode, description) in enumerate(LLM_MODES.items(), start=1):
+        console.print(f"  [bold]{number}[/]  {mode}: {description}")
+    while True:
+        answer = console.input("Choose 1 or 2 [1]: ").strip().lower()
+        if answer in ("", "1", "normal"):
+            return "normal"
+        if answer in ("2", "ollama"):
+            return "ollama"
+        console.print("Please enter 1 or 2.")
 
 
 def main() -> None:
@@ -58,16 +71,29 @@ def main() -> None:
     p.add_argument("--top-k", type=int, help="passages retrieved per search query (default: 6)")
     p.add_argument("--no-dense", action="store_true", help="keyword (BM25) retrieval only; skips the embedding model")
     p.add_argument("--no-cache", action="store_true", help="ignore cached LLM replies")
+    p.add_argument("--max-pages", type=int,
+                   help="condense FRD.docx to about this many pages, keeping every requirement; the uncondensed "
+                        "document is written to FRD_full.docx (default: 100; 0 for no limit)")
+    p.add_argument("--llm", choices=list(LLM_MODES),
+                   help="normal: OpenRouter with the Ollama fallback; ollama: local Ollama model only "
+                        "(default: asked before generating, or normal when not run from a terminal)")
+    p.add_argument("--parallel", type=int,
+                   help="model requests sent at the same time (default: PARALLEL_CALLS from .env, or 3; "
+                        "1 sends them one by one)")
     p.add_argument("--version", action="version", version=f"SpecForge {__version__}")
     args = p.parse_args()
 
     settings = Settings(use_dense=not args.no_dense, use_cache=not args.no_cache, dedup=args.dedup)
-    for name in ("chunk_words", "chunk_overlap", "top_k"):
+    for name in ("chunk_words", "chunk_overlap", "top_k", "parallel"):
         value = getattr(args, name)
         if value is not None:
             if value < (0 if name == "chunk_overlap" else 1):
                 p.error(f"--{name.replace('_', '-')} must be a positive number")
-            setattr(settings, name, value)
+            setattr(settings, "parallel_calls" if name == "parallel" else name, value)
+    if args.max_pages is not None:
+        if args.max_pages < 0:
+            p.error("--max-pages must be 0 or a positive number")
+        settings.max_pages = args.max_pages
     if settings.chunk_overlap >= settings.chunk_words:
         p.error("--chunk-overlap must be smaller than --chunk-words")
 
@@ -87,11 +113,20 @@ def main() -> None:
         console.print(input_summary(collection.records))
         sys.exit(0 if collection.with_status("processed") else 1)
 
+    if args.llm:
+        settings.llm_mode = args.llm
+    elif sys.stdin.isatty():
+        settings.llm_mode = _choose_llm(console)
+    console.print(f"Using the {settings.llm_mode} LLM mode")
+
     try:
         frd = build_frd(args.inputs, args.out, settings, args.title, prepared_by=args.prepared_by)
     except (LLMError, ValueError) as e:
         sys.exit(f"Error: {e}")
     console.print(f"\nWrote {args.out / 'FRD.md'}, {args.out / 'FRD.docx'}, {args.out / 'frd.json'}")
+    if (args.out / "FRD_full.docx").exists():
+        console.print(f"FRD.docx is condensed to fit {settings.max_pages} pages; "
+                      f"the uncondensed document is {args.out / 'FRD_full.docx'}")
     _report(console, frd.files)
 
 

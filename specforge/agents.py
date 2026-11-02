@@ -10,12 +10,13 @@ import json
 import logging
 import re
 import unicodedata
+from collections.abc import Callable
 
 from . import prompts
 from .config import Settings
 from .ingest import Chunk
 from .llm import LLM, LLMError
-from .models import (AccessModel, Module, OpenQuestion, ProjectContext, Requirement, RequirementList, Review,
+from .models import (AccessEntry, AccessModel, AccessRequirement, Module, OpenQuestion, ProjectContext, Requirement, RequirementList, Review,
                      Specification, Summary, UseCase, UseCaseList)
 from .retriever import HybridRetriever
 
@@ -48,6 +49,18 @@ def _shared() -> dict[str, str]:
     return {"grounding": prompts.text("grounding")}
 
 
+def _fit_prompt(render: Callable[[list[Chunk]], str], ranked: list[Chunk], budget: int | None) -> str:
+    """Renders with every excerpt, dropping the least relevant (the end of `ranked`) while over the budget."""
+    keep = list(ranked)
+    prompt = render(keep)
+    while budget is not None and len(prompt) > budget and len(keep) > 1:
+        keep.pop()
+        prompt = render(keep)
+    if len(keep) < len(ranked):
+        log.info(f"Dropped {len(ranked) - len(keep)} of {len(ranked)} excerpts to fit the local model's context")
+    return prompt
+
+
 # --- Agent 1: Document Reader ------------------------------------------------------------------
 
 def document_reader(llm: LLM, chunks: list[Chunk], settings: Settings) -> str:
@@ -56,11 +69,11 @@ def document_reader(llm: LLM, chunks: list[Chunk], settings: Settings) -> str:
         log.info(f"Reading all {len(chunks)} excerpts ({_words(chunks):,} words) in full")
         return "SOURCE EXCERPTS:\n" + format_chunks(chunks)
     parts = _batches(chunks, settings.full_context_words // 2)
-    digests = []
-    for i, part in enumerate(parts, 1):
-        log.info(f"Reading part {i}/{len(parts)} ({_words(part):,} words)")
-        digests.append(f"--- Notes on part {i} ---\n" + llm.complete(prompts.render(
-            "document_reader", part=i, parts=len(parts), excerpts=format_chunks(part), **_shared())))
+    log.info(f"Reading {len(parts)} parts ({_words(chunks):,} words)")
+    notes = llm.map(llm.complete, [prompts.render("document_reader", part=i, parts=len(parts),
+                                                  excerpts=format_chunks(part), **_shared())
+                                   for i, part in enumerate(parts, 1)])
+    digests = [f"--- Notes on part {i} ---\n{text}" for i, text in enumerate(notes, 1)]
     return "NOTES FROM READING THE SOURCE DOCUMENTS:\n" + "\n\n".join(digests)
 
 
@@ -88,26 +101,29 @@ def scope_analyst(llm: LLM, material: str, title: str | None) -> ProjectContext:
 
 # --- Agent 3: Specification Analyst ------------------------------------------------------------
 
-def specification_analyst(llm: LLM, material: str, ctx: ProjectContext) -> Specification:
-    return llm.complete_json(prompts.render("specification_analyst", title=ctx.title, material=material, **_shared()),
-                             Specification)
+def specification_analyst(llm: LLM, material: str, title: str | None) -> Specification:
+    """Runs alongside the Scope Analyst, so it uses the title the user gave, if any."""
+    return llm.complete_json(prompts.render("specification_analyst", title=title or "the system in the source material",
+                                            material=material, **_shared()), Specification)
 
 
 # --- Agent 4: Requirements Extractor (one run per module) --------------------------------------
 
 def requirements_extractor(llm: LLM, retriever: HybridRetriever, settings: Settings,
                            ctx: ProjectContext) -> list[Requirement]:
-    all_reqs: list[Requirement] = []
+    requests = []
     for module in ctx.modules:
         queries = module.search_queries or [module.name]
         chunks = retriever.search([f"{module.name}: {module.description}", *queries],
                                   settings.top_k, settings.max_context_chunks)
         log.info(f"Extracting {module.name} from {len(chunks)} excerpts")
         others = ", ".join(m.name for m in ctx.modules if m is not module) or "none"
-        result = llm.complete_json(prompts.render(
+        requests.append(prompts.render(
             "requirements_extractor", module=module.name, title=ctx.title, description=module.description,
             others=others, fields=prompts.text("requirement_fields"), priority_rules=prompts.text("priority_rules"),
-            excerpts=format_chunks(chunks), **_shared()), RequirementList)
+            excerpts=format_chunks(chunks), **_shared()))
+    all_reqs: list[Requirement] = []
+    for module, result in zip(ctx.modules, llm.map(lambda p: llm.complete_json(p, RequirementList), requests)):
         for req in result.requirements:
             req.module = module.name
         log.info(f"{module.name}: {len(result.requirements)} requirements")
@@ -131,12 +147,12 @@ def coverage_sweep(llm: LLM, retriever: HybridRetriever, settings: Settings, ctx
     existing = "\n".join(f"- [{r.module}] {r.title}: {r.description}" for r in reqs) or "(none)"
     found: list[Requirement] = []
     batches = _batches(uncited, settings.sweep_batch_words)
-    for i, batch in enumerate(batches, 1):
-        log.info(f"Checking {len(batch)} uncited excerpts for missed requirements ({i}/{len(batches)})")
-        result = llm.complete_json(prompts.render(
-            "coverage_sweep", title=ctx.title, modules=", ".join(names.values()),
-            fields=prompts.text("requirement_fields"), priority_rules=prompts.text("priority_rules"),
-            existing=existing, excerpts=format_chunks(batch), **_shared()), RequirementList)
+    log.info(f"Checking {len(uncited)} uncited excerpts for missed requirements ({len(batches)} batches)")
+    requests = [prompts.render(
+        "coverage_sweep", title=ctx.title, modules=", ".join(names.values()),
+        fields=prompts.text("requirement_fields"), priority_rules=prompts.text("priority_rules"),
+        existing=existing, excerpts=format_chunks(batch), **_shared()) for batch in batches]
+    for result in llm.map(lambda p: llm.complete_json(p, RequirementList), requests):
         for req in result.requirements:
             req.module = names.get(req.module.strip().lower(), GENERAL_MODULE)
         found += result.requirements
@@ -172,10 +188,36 @@ def number_requirements(ctx: ProjectContext, reqs: list[Requirement], known: set
 
 # --- Agent 6: Reviewer -------------------------------------------------------------------------
 
+def _fit_batches(reqs: list[Requirement], fields: tuple[str, ...], room: int) -> list[list[Requirement]]:
+    """Splits requirements, in order, into batches whose compact JSON stays within `room` characters."""
+    batches, current, used = [], [], 0
+    for req in reqs:
+        size = len(_compact([req], fields))
+        if current and used + size > room:
+            batches.append(current)
+            current, used = [], 0
+        current.append(req)
+        used += size
+    return batches + [current] if current else batches
+
+
 def reviewer(llm: LLM, ctx: ProjectContext, reqs: list[Requirement]) -> Review:
     fields = ("id", "module", "title", "description", "business_rules", "acceptance_criteria", "sources")
-    review = llm.complete_json(prompts.render("reviewer", title=ctx.title, requirements=_compact(reqs, fields)),
-                               Review)
+
+    def render(batch: list[Requirement]) -> str:
+        return prompts.render("reviewer", title=ctx.title, requirements=_compact(batch, fields))
+
+    budget = llm.prompt_budget()
+    batches = [reqs]
+    if budget is not None and len(render(reqs)) > budget:
+        batches = _fit_batches(reqs, fields, budget - len(render([])))
+    if len(batches) > 1:
+        log.info(f"Reviewing {len(reqs)} requirements in {len(batches)} batches")
+    review = Review()
+    for part in llm.map(lambda b: llm.complete_json(render(b), Review), batches):
+        review.merges += part.merges
+        review.issues += part.issues
+        review.open_questions += part.open_questions
     ids = {r.id for r in reqs}
     review.issues = [i for i in review.issues if i.req_id in ids]
     review.merges = [m for m in review.merges if m.keep in ids]
@@ -213,17 +255,28 @@ def refiner(llm: LLM, retriever: HybridRetriever, settings: Settings,
         return reqs
     by_id = {r.id: r for r in reqs}
     known = set(retriever.by_id)
-    for start in range(0, len(flagged), REFINE_BATCH):
-        batch = flagged[start:start + REFINE_BATCH]
-        log.info(f"Refining {len(batch)} flagged requirements")
+    budget = llm.prompt_budget()
+    queue = [flagged[start:start + REFINE_BATCH] for start in range(0, len(flagged), REFINE_BATCH)]
+    requests: list[tuple[list[Requirement], str]] = []
+    while queue:
+        batch = queue.pop(0)
         cited = [retriever.by_id[s] for r in batch for s in r.sources]
         related = retriever.search([r.description for r in batch], 2, settings.max_context_chunks)
-        chunks = sorted({c.id: c for c in cited + related}.values(), key=lambda c: c.id)
-        payload = [{**r.model_dump(exclude={"module", "notes"}), "reviewer_notes": notes[r.id]} for r in batch]
-        result = llm.complete_json(prompts.render(
-            "refiner", priority_rules=prompts.text("priority_rules"),
-            flagged=json.dumps(payload, indent=1, ensure_ascii=False), excerpts=format_chunks(chunks), **_shared()),
-            RequirementList)
+        ranked = list({c.id: c for c in cited + related}.values())
+        payload = json.dumps([{**r.model_dump(exclude={"module", "notes"}), "reviewer_notes": notes[r.id]}
+                              for r in batch], indent=1, ensure_ascii=False)
+
+        def render(chunks: list[Chunk]) -> str:
+            return prompts.render("refiner", priority_rules=prompts.text("priority_rules"), flagged=payload,
+                                  excerpts=format_chunks(sorted(chunks, key=lambda c: c.id)), **_shared())
+
+        if budget is not None and len(batch) > 1 and len(render(ranked)) > budget:
+            queue[:0] = [batch[:len(batch) // 2], batch[len(batch) // 2:]]
+            continue
+        requests.append((batch, _fit_prompt(render, ranked, budget)))
+    log.info(f"Refining {len(flagged)} flagged requirements ({len(requests)} batches)")
+    results = llm.map(lambda request: llm.complete_json(request[1], RequirementList), requests)
+    for (batch, _), result in zip(requests, results):
         batch_ids = {r.id for r in batch}
         for new in result.requirements:
             if new.id not in batch_ids:
@@ -241,6 +294,24 @@ def refiner(llm: LLM, retriever: HybridRetriever, settings: Settings,
 
 ACCESS_QUERIES = ["access rights permissions authorization", "approve approval sign off",
                   "administrator manage users", "view edit delete restricted"]
+ACCESS_BATCH = 20
+
+
+def _merge_access(model: AccessModel) -> AccessModel:
+    """Combines the access models of several batches: one matrix row per role and scope, no repeated rules."""
+    rows: dict[tuple[str, str], AccessEntry] = {}
+    for entry in model.matrix:
+        row = rows.setdefault((entry.role.strip().lower(), entry.scope.strip().lower()), entry)
+        if row is not entry:
+            row.allowed_actions = list(dict.fromkeys(row.allowed_actions + entry.allowed_actions))
+            row.restrictions = list(dict.fromkeys(row.restrictions + entry.restrictions))
+            row.sources = list(dict.fromkeys(row.sources + entry.sources))
+    rules: dict[str, AccessRequirement] = {}
+    for rule in model.access_requirements:
+        rules.setdefault(rule.requirement.strip().lower(), rule)
+    model.access_requirements = list(rules.values())
+    model.matrix = list(rows.values())
+    return model
 
 
 def access_analyst(llm: LLM, retriever: HybridRetriever, settings: Settings, ctx: ProjectContext,
@@ -248,11 +319,28 @@ def access_analyst(llm: LLM, retriever: HybridRetriever, settings: Settings, ctx
     queries = [f"{r.role} access permissions" for r in ctx.roles] + ACCESS_QUERIES
     chunks = retriever.search(queries, settings.top_k, settings.max_context_chunks)
     log.info(f"Defining role-based access for {len(ctx.roles)} roles from {len(chunks)} excerpts")
-    model = llm.complete_json(prompts.render(
-        "access_analyst", title=ctx.title,
-        roles=_compact(ctx.roles, ("role", "description", "responsibilities", "access")),
-        requirements=_compact(reqs, ("id", "module", "title", "description", "actor", "business_rules")),
-        priority_rules=prompts.text("priority_rules"), excerpts=format_chunks(chunks), **_shared()), AccessModel)
+
+    fields = ("id", "module", "title", "description", "actor", "business_rules")
+
+    def render(batch: list[Requirement]) -> str:
+        return prompts.render(
+            "access_analyst", title=ctx.title,
+            roles=_compact(ctx.roles, ("role", "description", "responsibilities", "access")),
+            requirements=_compact(batch, fields), priority_rules=prompts.text("priority_rules"),
+            excerpts=format_chunks(chunks), **_shared())
+
+    budget = llm.prompt_budget()
+    # Small batches keep each reply well inside the local model's output limit; every excerpt still goes into each call.
+    batches = [reqs[start:start + ACCESS_BATCH] for start in range(0, len(reqs), ACCESS_BATCH)]
+    if budget is not None:
+        batches = [part for batch in batches for part in _fit_batches(batch, fields, budget - len(render([])))]
+    model = AccessModel()
+    for part in llm.map(lambda b: llm.complete_json(render(b), AccessModel), batches):
+        model.access_requirements += part.access_requirements
+        model.matrix += part.matrix
+        model.open_questions += part.open_questions
+    if len(batches) > 1:
+        model = _merge_access(model)
     known = set(retriever.by_id)
     for item in [*model.access_requirements, *model.matrix]:
         item.sources = known_sources(item.sources, known)
@@ -284,15 +372,27 @@ def use_case_writer(llm: LLM, retriever: HybridRetriever, ctx: ProjectContext, s
     by_id = {r.id: r for r in reqs}
     known = set(retriever.by_id)
     use_cases: list[UseCase] = []
-    batches = _module_batches(reqs, USE_CASE_BATCH)
-    for i, batch in enumerate(batches, 1):
-        log.info(f"Writing use cases for {len(batch)} requirements ({i}/{len(batches)})")
-        cited = list(dict.fromkeys(s for r in batch for s in r.sources))[:USE_CASE_EXCERPTS]
-        result = llm.complete_json(prompts.render(
-            "use_case_writer", title=ctx.title, roles=roles, statuses=statuses,
-            requirements=_compact(batch, ("id", "module", "title", "description", "actor", "inputs", "outputs",
-                                          "business_rules", "acceptance_criteria", "sources")),
-            excerpts=format_chunks([retriever.by_id[s] for s in cited]), **_shared()), UseCaseList)
+    budget = llm.prompt_budget()
+    queue = _module_batches(reqs, USE_CASE_BATCH)
+    requests: list[tuple[list[Requirement], str]] = []
+    while queue:
+        batch = queue.pop(0)
+        cited_ids = list(dict.fromkeys(s for r in batch for s in r.sources))[:USE_CASE_EXCERPTS]
+        cited = [retriever.by_id[s] for s in cited_ids]
+        requirements = _compact(batch, ("id", "module", "title", "description", "actor", "inputs", "outputs",
+                                        "business_rules", "acceptance_criteria", "sources"))
+
+        def render(chunks: list[Chunk]) -> str:
+            return prompts.render("use_case_writer", title=ctx.title, roles=roles, statuses=statuses,
+                                  requirements=requirements, excerpts=format_chunks(chunks), **_shared())
+
+        if budget is not None and len(batch) > 1 and len(render(cited)) > budget:
+            queue[:0] = [batch[:len(batch) // 2], batch[len(batch) // 2:]]
+            continue
+        requests.append((batch, _fit_prompt(render, cited, budget)))
+    log.info(f"Writing use cases for {len(reqs)} requirements ({len(requests)} batches)")
+    results = llm.map(lambda request: llm.complete_json(request[1], UseCaseList), requests)
+    for (batch, _), result in zip(requests, results):
         batch_ids = {r.id for r in batch}
         for uc in result.use_cases:
             uc.requirements = [rid for rid in dict.fromkeys(uc.requirements) if rid in batch_ids]
