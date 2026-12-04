@@ -1,0 +1,34 @@
+id = "coverage_sweep"
+version = "2.2.0"
+title = "Agent 5: Coverage Sweep"
+kind = "template"
+date = "2026-11-03"
+purpose = "Re-reads passages that no requirement cites yet and extracts only the requirements the existing set misses, assigning each to a module."
+used_by = "specforge/agents.py: coverage_sweep()"
+variables = ["title", "modules", "fields", "priority_rules", "grounding", "existing", "excerpts", "project_context"]
+output = "JSON validated as models.RequirementList"
+changes = "Out-of-scope items in the project context are excluded explicitly: small local models extracted roadmap features as requirements although the scope analysis listed them as out of scope, contradicting the scope section. agents.set_aside_out_of_scope() also guards this in code."
+
+template = '''
+You are a business analyst checking that the FRD for {title} misses nothing.
+
+{project_context}
+
+No requirement cites the excerpts below yet. Many may be background with no requirements in them. Extract only the functional requirements they contain that the existing requirements do not already cover, and assign each to the best-fitting module: {modules}.
+
+{fields}
+- module: one of the module names above, spelled exactly.
+
+{priority_rules}
+
+Anything the project context lists as out of scope (for example a future roadmap item) is not a requirement of this document: do not write a requirement for it.
+{grounding} Returning an empty list is fine when there is nothing new.
+
+Return only a JSON object of this shape:
+{{"requirements": [{{"module": "", "title": "", "description": "The system shall ...", "actor": "", "priority": "To be confirmed", "priority_basis": "", "inputs": [], "outputs": [], "business_rules": [], "acceptance_criteria": [], "sources": ["D1-001"]}}]}}
+
+EXISTING REQUIREMENTS:
+{existing}
+
+UNCITED EXCERPTS:
+{excerpts}'''

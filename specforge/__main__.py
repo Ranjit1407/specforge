@@ -12,6 +12,7 @@ from .config import LLM_MODES, Settings
 from .ingest import DEDUP_POLICIES, SUPPORTED, InputError, chunk_documents, collect_inputs
 from .llm import LLMError
 from .pipeline import build_frd, input_summary
+from .store import RunBusy
 
 STATUS_STYLE = {"processed": "green", "skipped": "yellow", "duplicate": "cyan", "failed": "red"}
 
@@ -70,10 +71,10 @@ def main() -> None:
     p.add_argument("--chunk-overlap", type=int, help="words shared between neighbouring passages (default: 40)")
     p.add_argument("--top-k", type=int, help="passages retrieved per search query (default: 6)")
     p.add_argument("--no-dense", action="store_true", help="keyword (BM25) retrieval only; skips the embedding model")
-    p.add_argument("--no-cache", action="store_true", help="ignore cached LLM replies")
+    p.add_argument("--no-cache", action="store_true", help="start from scratch: ignore cached LLM replies and checkpoints of earlier runs")
     p.add_argument("--max-pages", type=int,
-                   help="condense FRD.docx to about this many pages, keeping every requirement; the uncondensed "
-                        "document is written to FRD_full.docx (default: 100; 0 for no limit)")
+                   help="set FRD.docx compactly to fit about this many pages, keeping every requirement; the "
+                        "uncondensed document is written to FRD_full.docx (default: 15; 0 for no limit)")
     p.add_argument("--llm", choices=list(LLM_MODES),
                    help="normal: OpenRouter with the Ollama fallback; ollama: local Ollama model only "
                         "(default: asked before generating, or normal when not run from a terminal)")
@@ -113,7 +114,9 @@ def main() -> None:
         console.print(input_summary(collection.records))
         sys.exit(0 if collection.with_status("processed") else 1)
 
-    if args.llm:
+    if settings.ollama_only:
+        pass  # no OpenRouter key: Ollama is the only option
+    elif args.llm:
         settings.llm_mode = args.llm
     elif sys.stdin.isatty():
         settings.llm_mode = _choose_llm(console)
@@ -121,7 +124,7 @@ def main() -> None:
 
     try:
         frd = build_frd(args.inputs, args.out, settings, args.title, prepared_by=args.prepared_by)
-    except (LLMError, ValueError) as e:
+    except (LLMError, ValueError, RunBusy) as e:
         sys.exit(f"Error: {e}")
     console.print(f"\nWrote {args.out / 'FRD.md'}, {args.out / 'FRD.docx'}, {args.out / 'frd.json'}")
     if (args.out / "FRD_full.docx").exists():

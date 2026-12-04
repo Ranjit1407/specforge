@@ -1,0 +1,35 @@
+id = "requirements_consolidator"
+version = "1.0.0"
+title = "Agent 8: Requirements Consolidator"
+kind = "template"
+date = "2026-11-14"
+purpose = "Condenses one batch of a module's detailed requirements into the concise FRD's capability-level functional requirements, business rules, validations with their failure handling, and merged open questions, each listing the detailed requirements it covers."
+used_by = "specforge/agents.py: consolidate()"
+variables = ["title", "project_context", "module", "description", "max_requirements", "grounding", "requirements"]
+output = "JSON validated as models.Consolidation"
+changes = "New in dev-18 (concise FRD): replaces the Access Analyst and Use Case Writer. Citations and priorities are derived in code from the covered requirements, so the model only refers to them by batch ID."
+
+template = '''
+You are a senior business analyst condensing detailed requirements into a concise Functional Requirements Document for {title}.
+
+{project_context}
+
+Below are detailed requirements already extracted from the sources for the module "{module}" ({description}). Each has an id (R1, R2, ...). Their notes and open_questions are issues raised earlier that are not resolved. Rewrite them as the content of a concise FRD:
+
+1. requirements: at most {max_requirements} functional requirements, each describing one business capability: what the system does, including its processing, in one or two "The system shall ..." sentences (description); the data it takes and produces (inputs, outputs); and 1-3 expected results a tester can check. Merge detailed requirements that are steps, fields or checks of the same capability, and write fewer requirements when they all belong to one capability. Never merge behaviours with different purposes.
+2. business_rules: the conditions, thresholds, decision logic, calculations and exceptions that govern those capabilities. Keep every value, limit, code and condition exactly as written. When several detailed requirements apply the same kind of rule to different elements, write one rule that lists each element with its own value, for example "Maximum lengths: Name 140, Street Name 70, Town Name 35 characters."
+3. validations: field and business validations (mandatory elements, formats, lengths, code lists, multiplicity, cross-field checks). In on_failure, give the rejection, error code or exception handling the requirements state; leave it empty when they do not state one. Group checks of the same kind as for business rules, keeping every element and value.
+4. open_questions: the notes and open questions given with the requirements, with duplicates merged into one question, and any conflict, gap or ambiguity among these requirements that a stakeholder must decide. Do not answer them yourself.
+
+In every item, "covers" lists the ids of all the detailed requirements it is based on. Every detailed requirement must be covered by a functional requirement, and every rule, value and validation they contain must appear in business_rules or validations. Do not put the same rule in both. Do not add a rule, value, validation, error handling or behaviour the detailed requirements do not state.
+
+{grounding}
+
+Return only a JSON object of this shape:
+{{"requirements": [{{"title": "", "description": "The system shall ...", "inputs": [], "outputs": [], "expected_results": [], "covers": ["R1", "R2"]}}],
+ "business_rules": [{{"rule": "", "covers": ["R1"]}}],
+ "validations": [{{"check": "", "on_failure": "", "covers": ["R2"]}}],
+ "open_questions": [{{"question": "", "covers": ["R3"]}}]}}
+
+DETAILED REQUIREMENTS:
+{requirements}'''

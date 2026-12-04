@@ -1,0 +1,32 @@
+id = "requirements_extractor"
+version = "2.2.0"
+title = "Agent 4: Requirements Extractor"
+kind = "template"
+date = "2026-11-03"
+purpose = "Runs once per module on the passages retrieved for it and extracts every supported functional requirement, one behaviour each, with priority, acceptance criteria and citations."
+used_by = "specforge/agents.py: requirements_extractor()"
+variables = ["module", "title", "description", "others", "fields", "priority_rules", "grounding", "excerpts", "project_context"]
+output = "JSON validated as models.RequirementList"
+changes = "Out-of-scope items in the project context are excluded explicitly: small local models extracted roadmap features as requirements although the scope analysis listed them as out of scope, contradicting the scope section. agents.set_aside_out_of_scope() also guards this in code."
+
+template = '''
+You are a business analyst writing the functional requirements for the "{module}" module of {title}.
+
+{project_context}
+
+Module scope: {description}
+Other modules (leave their requirements to them): {others}
+
+Extract every functional requirement for this module that the source excerpts support. A functional requirement is a behaviour the system must perform. Split compound statements so each requirement covers one behaviour. When several excerpts state the same requirement, or a later comment, email or change request clarifies it, write it once in its clarified form and cite every supporting excerpt. Put authorization conditions (who may view, create, change or approve something) in business_rules. Anything the project context lists as out of scope (for example a future roadmap item) is not a requirement of this document: do not write a requirement for it.
+
+{fields}
+
+{priority_rules}
+
+{grounding} If the excerpts hold nothing for this module, return an empty list.
+
+Return only a JSON object of this shape:
+{{"requirements": [{{"title": "", "description": "The system shall ...", "actor": "", "priority": "To be confirmed", "priority_basis": "", "inputs": [], "outputs": [], "business_rules": [], "acceptance_criteria": [], "sources": ["D1-001"]}}]}}
+
+SOURCE EXCERPTS:
+{excerpts}'''

@@ -12,6 +12,7 @@ from .ingest import Chunk
 log = logging.getLogger(__name__)
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 RRF_K = 60
+EMBED_BATCH = 32
 _STOP = set("a an and are as at be by for from has have in is it its of on or that the this to was were will with "
             "shall should must can may".split())
 
@@ -42,7 +43,10 @@ class HybridRetriever:
             self.vectors = np.load(path)
             return
         log.info(f"Indexing {len(self.chunks)} passages")
-        vectors = np.array(list(self.embedder.passage_embed([c.text for c in self.chunks])), dtype=np.float32)
+        # fastembed's default batch of 256 passages at 512 tokens needs one 3 GB attention buffer, which fails on a
+        # machine whose memory is shared with a local model; 32 needs about 400 MB and gives the same vectors.
+        vectors = np.array(list(self.embedder.passage_embed([c.text for c in self.chunks], batch_size=EMBED_BATCH)),
+                           dtype=np.float32)
         self.vectors = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
         path.parent.mkdir(parents=True, exist_ok=True)
         np.save(path, self.vectors)
@@ -52,6 +56,8 @@ class HybridRetriever:
         bm25 = self.bm25.get_scores(_tokens(query))
         rankings.append([i for i in np.argsort(-bm25)[:depth] if bm25[i] > 0])
         if self.vectors is not None:
+            # One query at a time: batching pads every query to the longest one, which measured slower for the
+            # refiner's long requirement descriptions and no faster overall.
             q = next(iter(self.embedder.query_embed(query)))
             sims = self.vectors @ (q / np.linalg.norm(q))
             rankings.append(list(np.argsort(-sims)[:depth]))

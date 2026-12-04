@@ -1,0 +1,25 @@
+id = "document_consolidator"
+version = "1.0.0"
+title = "Agent 1b: Document Consolidator"
+kind = "template"
+date = "2026-11-02"
+purpose = "Hierarchical summarization: merges the Document Reader's notes on several parts into one set of notes when all the notes together are still too large for the analysts' context, without losing requirements, rules, values or excerpt IDs."
+used_by = "specforge/agents.py: _consolidate()"
+variables = ["groups", "grounding", "notes"]
+output = "Plain-text notes (LLM.complete)"
+changes = "New prompt: second level of the hierarchical reading of large document sets (context preservation, dev-17)."
+
+template = '''
+You are a business analyst merging notes that colleagues wrote on {groups} consecutive parts of one project's source documents.
+
+Rewrite them as one set of notes under the same headings: Purpose and goals; Users, roles and permissions; People, approvers and contacts; Features and behaviours; Business rules and exact values; Priorities; Workflow statuses; Data and records; Integrations and external systems; User interface; Non-functional needs and constraints; Assumptions and dependencies; Explicitly out of scope; Open issues or conflicts.
+
+- Keep every distinct requirement, business rule, exact value, limit, role, workflow step, dependency, constraint and domain term, in the documents' own words.
+- Merge points that say the same thing into one, keeping all of their excerpt IDs, e.g. [D1-004, D2-017].
+- When parts contradict each other, keep both statements and list the conflict under "Open issues or conflicts" with both IDs.
+- Shorten wording, never facts: drop repetition and filler, not content. Every point keeps its excerpt IDs in brackets.
+
+{grounding}
+
+NOTES:
+{notes}'''

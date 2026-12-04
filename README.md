@@ -28,7 +28,7 @@ Current version: **2.1.0**.
 
 ## 1. Overview
 
-Writing an FRD usually means days of reading BRDs, workshop notes, emails and change requests and rewriting them as requirements. SpecForge produces the first draft in one run. It reads every file, identifies the modules and user roles, writes testable requirements with acceptance criteria, reviews and refines them, and builds a 21-section enterprise FRD in Word, Markdown and JSON.
+Writing an FRD usually means days of reading BRDs, workshop notes, emails and change requests and rewriting them as requirements. SpecForge produces the first draft in one run. It reads every file, identifies the modules and user roles, writes testable requirements with acceptance criteria, reviews and refines them, consolidates them into capability-level requirements, business rules and validations, and builds a concise nine-section FRD in Word, Markdown and JSON.
 
 Three properties make the draft trustworthy enough to review:
 
@@ -41,9 +41,9 @@ SpecForge has two front ends over the same pipeline: a command-line tool and a l
 ## 2. Key Features
 
 - **Any input shape**: a single file, several files, folders and nested subfolders (`.pdf`, `.docx`, `.xlsx`, `.md`, `.txt`), from the web UI or the CLI, with validation, deduplication and a per-file status report.
-- **Enterprise FRD template**: a 21-section document covering document information, sign-off authority, team contacts, revision history, objective, overview and scope, end-user roles, the functional requirements summary, role-based access requirements, detailed use cases, the access matrix, assumptions and dependencies, status and priority definitions, non-functional, integration and UI requirements, open questions, the traceability matrix, acceptance criteria and sign-off. See [The FRD template](#the-frd-template).
-- **Ten-agent pipeline**: reader, scope analyst, specification analyst, per-module requirements extractor, coverage sweep, reviewer, refiner, access analyst, use case writer and writer.
-- **Grounded and traceable**: every requirement cites the source passages it came from, and the FRD ends with a traceability matrix.
+- **Concise FRD**: nine sections (introduction, purpose and scope, system overview, functional requirements, business rules, validation and exception handling, input and output specifications, assumptions and dependencies, open questions), aiming at 5-15 pages. Each item is stated once. See [The FRD template](#the-frd-template).
+- **Nine-agent pipeline**: reader, scope analyst, specification analyst, per-module requirements extractor, coverage sweep, reviewer, refiner, requirements consolidator and writer. Extraction works rule by rule so nothing is missed; the consolidator then turns those rules into capability-level requirements, business rules and validations.
+- **Grounded and traceable**: every requirement, business rule and validation cites the source passages it came from.
 - **Nothing invented**: priorities (Critical, High, Medium, Low) are set only when the sources support them, and otherwise marked "To be confirmed". Missing information reads "Not specified in source material", and conflicts become open questions instead of being resolved silently.
 - **Exports**: Word (`FRD.docx`), Markdown (`FRD.md`) and JSON (`frd.json`).
 - **Web UI**: drag-and-drop or folder upload, live progress, a Stop button, and an FRD preview with downloads.
@@ -57,10 +57,10 @@ SpecForge has two front ends over the same pipeline: a command-line tool and a l
 |---|---|
 | Frontend | One static HTML file with vanilla JavaScript (no build step); Server-Sent Events for live progress |
 | Backend | Python 3.11+, FastAPI and Uvicorn (web); argparse and Rich (CLI) |
-| Database | None. Caches, uploads and outputs are plain files under `.cache/`, `runs/` and `output/` |
+| Database | PostgreSQL (or SQLite when `DATABASE_URL` is not set) through SQLAlchemy, with Alembic migrations: checkpoints of every run, stage and model request, and the web job list. Uploads and outputs are files under `runs/` and `output/` |
 | AI / ML | OpenRouter free models through the OpenAI SDK; Ollama for local models; fastembed with `BAAI/bge-small-en-v1.5` embeddings; rank-bm25; Pydantic for validating every model reply |
 | APIs / Integrations | OpenRouter API, Ollama HTTP API; pypdf, python-docx and openpyxl for reading inputs; python-docx for writing `FRD.docx` |
-| Testing | No automated test suite yet; `python -m specforge.prompts check`, `--check` runs and manual end-to-end runs (see [Testing](#12-testing)) |
+| Testing | pytest suite in `tests/` (recovery, idempotency, context management, web API) with a scripted stand-in for the model; `benchmarks/compare_frd.py` for model and version comparisons (see [Testing](#12-testing)) |
 | Deployment | Runs locally on Windows, macOS or Linux; no hosted deployment |
 
 ## 4. System Architecture
@@ -71,21 +71,21 @@ documents ─► chunk ─► hybrid index (BM25 + bge-small embeddings, fused w
    ┌──────────────────────────┴────────────────────────────────────────────────┐
    │  1 Document Reader       small sets: whole text passed on as-is;          │
    │                          large sets: summarised part by part, with IDs    │
-   │  2 Scope Analyst         title, purpose, scope, user roles, named people  │
-   │                          and sign-off authority, modules + search queries │
-   │  3 Specification Analyst assumptions, dependencies, statuses,             │
-   │                          non-functional, integration and UI requirements  │
+   │  2 Scope Analyst         title, purpose, scope, user roles, named people, │
+   │                          modules + search queries                         │
+   │  3 Specification Analyst assumptions, dependencies, interfaces and other  │
+   │                          supporting detail                                │
    │  4 Req. Extractor        per module: retrieve → requirements with         │
    │                          priority, acceptance criteria + citations        │
    │  5 Coverage Sweep        excerpts no requirement cites → missed reqs      │
    │  6 Reviewer              duplicates, conflicts, ambiguity, open questions │
    │  7 Refiner               flagged reqs + their cited evidence → rewritten  │
-   │  8 Access Analyst        role-based access requirements + access matrix   │
-   │  9 Use Case Writer       detailed use cases for the final requirements    │
-   │ 10 Writer                objective, overview, purpose of the initiative   │
+   │  8 Req. Consolidator     per module: detailed reqs → capability-level     │
+   │                          reqs, business rules, validations, questions     │
+   │  9 Writer                objective, overview, purpose of the initiative   │
    └────────────────────────────────────────────────────────────────────────────┘
                               │
-     code assigns IDs, merges open questions, builds the 21-section template
+     code assigns IDs, derives citations, merges open questions, builds the 9 sections
                               │
                 FRD.docx · FRD.md · frd.json · steps/*.json
 ```
@@ -95,8 +95,8 @@ How the parts interact:
 - **Entry points.** The CLI (`python -m specforge`) and the web server (`python -m specforge.web`) both call the same pipeline, so the same inputs give the same results. The web server queues jobs and runs one at a time.
 - **Ingest and retrieval.** Every input file is validated, deduplicated and split into passages with IDs such as `D2-001`. The passages are indexed for keyword (BM25) and embedding search.
 - **Agents.** Each agent fills a versioned prompt from `prompts/`, sends it through the LLM client and gets back JSON that is validated with Pydantic.
-- **LLM client.** It checks the on-disk cache first, then tries the OpenRouter models in order, then the local Ollama model. It sends up to `PARALLEL_CALLS` requests at once (3 by default): the per-module extraction, every batch of a stage, scope with specification, and access rules with use cases and the summary all run together, while results are merged in a fixed order so the document does not depend on timing. A rate-limited model is skipped for 60 seconds. It backs off when every model fails and asks the model to repair invalid JSON.
-- **Renderer.** Code, not the model, builds the template: section order, numbering, IDs, tables, priority definitions and traceability status. The same content is written as Word, Markdown, JSON and the web preview.
+- **LLM client.** It checks the on-disk cache first, then tries the OpenRouter models in order, then the local Ollama model. It sends up to `PARALLEL_CALLS` requests at once (3 by default): the per-module extraction, every batch of a stage, and scope with specification all run together, while results are merged in a fixed order so the document does not depend on timing. A rate-limited model is skipped for 60 seconds. It backs off when every model fails and asks the model to repair invalid JSON.
+- **Renderer.** Code, not the model, builds the template: section order, numbering, IDs, tables and source references. The same content is written as Word, Markdown, JSON and the web preview.
 
 Techniques used:
 
@@ -104,7 +104,7 @@ Techniques used:
 - **Hybrid retrieval.** BM25 catches exact terms (IDs, numbers, jargon) and dense embeddings catch paraphrases; Reciprocal Rank Fusion merges the two rankings.
 - **Agent-generated queries.** Each module's search queries are written by the Scope Analyst in the vocabulary of the documents.
 - **Coverage check.** Any passage that no requirement cites is re-read, so requirements that retrieval missed are recovered.
-- **Grounding and traceability.** Every excerpt carries an ID (such as `D2-001`). Requirements must cite IDs, citations to unknown IDs are removed and flagged, and the FRD ends with a traceability matrix.
+- **Grounding and traceability.** Every excerpt carries an ID (such as `D2-001`). Requirements must cite IDs, and citations to unknown IDs are removed and flagged. The consolidator never writes citations: each consolidated requirement, rule and validation cites exactly the passages of the detailed requirements it covers.
 - **Structured outputs.** Each agent returns JSON that is validated with Pydantic. Invalid replies are sent back to the model to repair.
 - **Critique and refine.** The Reviewer flags problems and only the flagged requirements are rewritten. Conflicts between sources become open questions instead of being decided silently.
 - **Deterministic rendering.** The LLM produces content, and code builds the template.
@@ -126,20 +126,25 @@ SpecForge/
 │   ├── agents.py            the ten agents, ID assignment and open-question merging
 │   ├── prompts.py           prompt catalog loader and CLI: python -m specforge.prompts
 │   ├── llm.py               model client: OpenRouter, local Ollama fallback, backoff, JSON repair, cache, cancellation
+│   ├── store.py             checkpoint database: runs, stages, model requests and web jobs (SQLAlchemy)
 │   ├── models.py            Pydantic schemas for the FRD and its parts
-│   ├── render.py            the 21-section template: Word, Markdown and web preview
+│   ├── render.py            the nine-section template: Word, Markdown and web preview
 │   └── config.py            settings and .env loading
 ├── prompts/
 │   ├── runtime/             prompts sent to the model, one folder per prompt, one file per version
 │   └── development/         requests that built the project, versioned the same way
-├── requirements.txt         Python dependencies
+├── migrations/              Alembic migrations for the checkpoint database (applied automatically on start)
+├── tests/                   pytest suite; runs without a model or a database server
+├── benchmarks/              compare_frd.py: coverage, citations, duplicates and timings of FRDs from the same inputs
+├── alembic.ini              Alembic configuration
+├── requirements.txt         Python dependencies (requirements-dev.txt adds pytest)
 ├── .env.example             configuration template (copy to .env)
 ├── .gitignore               files excluded from Git
 ├── .gitattributes           line-ending and binary-file rules
 └── README.md                project documentation
 ```
 
-Created at run time and git-ignored: `.env`, `.venv/`, `.cache/` (embedding model and cached model replies), `runs/` (web jobs: uploads and results), `output/` (CLI results).
+Created at run time and git-ignored: `.env`, `.venv/`, `.cache/` (embedding model, cached model replies and, without `DATABASE_URL`, the SQLite checkpoint database `specforge.db`), `runs/` (web jobs: uploads and results), `output/` (CLI results).
 
 ## 6. Prerequisites
 
@@ -148,6 +153,7 @@ Created at run time and git-ignored: `.env`, `.venv/`, `.cache/` (embedding mode
 - Git.
 - An OpenRouter API key (free at [openrouter.ai](https://openrouter.ai)), or [Ollama](https://ollama.com/download) with a downloaded model, or both. See [Configuration](#10-configuration).
 - Internet access on the first run to download the embedding model (about 67 MB), unless you use `--no-dense`.
+- Optional: PostgreSQL 14 or newer for checkpoints and job history. Without it SpecForge uses a SQLite file, with the same behaviour.
 - Read access to the public repository.
 
 ## 7. Installation and Setup
@@ -202,7 +208,21 @@ Then put your OpenRouter key in `.env` as `OPENROUTER_API_KEY`, or set `OLLAMA_M
 
 ### Step 5: Initialize the database
 
-SpecForge has no database, so there is nothing to initialise. On the first run it downloads the embedding model (about 67 MB) into `.cache/`. Use `--no-dense` to skip it and use keyword search only.
+SpecForge stores checkpoints (the state of every run, stage and model request) and the web job list in a database. The schema is created and upgraded automatically on start, so there is no manual step after the database exists.
+
+- **PostgreSQL (recommended):** create an empty database and point `DATABASE_URL` at it in `.env`:
+  ```bash
+  psql -U postgres -c "CREATE DATABASE specforge"
+  ```
+  ```ini
+  DATABASE_URL=postgresql+psycopg://postgres:<password>@localhost:5432/specforge
+  ```
+  Percent-encode special characters in the password (for example `!` as `%21`).
+- **SQLite:** leave `DATABASE_URL` unset; SpecForge uses `.cache/specforge.db`.
+
+To apply migrations by hand (for example before a deployment): `python -m alembic upgrade head`. If the database cannot be reached, the run continues without checkpoints and logs a warning.
+
+On the first run SpecForge also downloads the embedding model (about 67 MB) into `.cache/`. Use `--no-dense` to skip it and use keyword search only.
 
 ## 8. Running the Project
 
@@ -254,7 +274,7 @@ python -m specforge project-docs/ --check                     # validate and lis
 | `--chunk-words N`, `--chunk-overlap N` | Passage size and overlap in words (defaults 220 and 40) |
 | `--top-k N` | Passages retrieved per search query (default 6) |
 | `--no-dense` | Keyword (BM25) retrieval only; skips the embedding model download |
-| `--no-cache` | Ignore cached model replies |
+| `--no-cache` | Start from scratch: ignore cached model replies and the checkpoints of earlier runs of the same inputs |
 | `--parallel N` | Model requests sent at the same time (default `PARALLEL_CALLS`, or 3); `1` sends them one by one |
 | `--max-pages N` | Condense `FRD.docx` to about N pages, keeping every requirement; the uncondensed document goes to `FRD_full.docx` (default `100`; `0` for no limit). See [Outputs](#outputs) |
 | `--llm normal\|ollama` | `normal`: OpenRouter models with the Ollama fallback. `ollama`: local Ollama model only. In a terminal the run asks which to use before generating; without a terminal it uses `normal` unless this option is given |
@@ -270,53 +290,44 @@ Every file found gets a record with its relative path (for example `project-docs
 - **duplicate**: same content as another file, or the same file listed twice.
 - **failed**: could not be used (empty, unreadable, corrupt, password-protected, or a PDF with no text layer). The rest of the files are still processed.
 
-Hidden files and folders (`.git`, `.DS_Store`) and Office lock files (`~$name.docx`) are ignored. A path that does not exist stops the run before anything is processed. The per-file results appear in the CLI output, on the result page, in the FRD's appendices (Appendix B lists files not included) and in `frd.json` under `files`. The run fails only when no file at all can be read.
+Hidden files and folders (`.git`, `.DS_Store`) and Office lock files (`~$name.docx`) are ignored. A path that does not exist stops the run before anything is processed. The per-file results appear in the CLI output, on the result page, in the FRD's introduction (files not used) and in `frd.json` under `files`. The run fails only when no file at all can be read.
 
 ### Outputs
 
 Each run writes `FRD.docx`, `FRD.md`, `frd.json` and `preview.html`, plus `steps/*.json` with every stage's intermediate result, to the output folder (`output/` for the CLI, `runs/<job-id>/output/` for the web UI).
 
-`FRD.docx` is kept to about 100 pages (`--max-pages`). When the full document would be longer, it is condensed step by step, stopping as soon as it fits:
+`FRD.docx` aims at 5-15 pages (`--max-pages`, default 15). The length comes mostly from consolidation (below): the extractor writes one requirement per behaviour or rule so nothing in the sources is missed, and the Requirements Consolidator turns each module's detailed requirements into a few capability-level requirements, with their rules and validations in compact tables. A document that is still longer is set more compactly, stopping as soon as it fits:
 
 1. A compact layout: narrower margins and 9 pt tables.
-2. Sources cited as excerpt ID and page; Appendix A maps each document ID to its file.
-3. Each fact stated once: acceptance criteria in section 20, source references in section 19.
-4. Use case fields run together instead of one label and list per field.
-5. One table row per use case: user story, roles, expected result and requirements.
-6. Use cases listed by name, roles and the requirements they cover.
-7. 8 pt tables.
+2. Sources cited as ranges of excerpt IDs (`D1-004–012`) without page numbers.
+3. 8 pt tables.
 
-Every requirement, access rule, acceptance criterion and open question stays in at every step. A note under the title says what was condensed, and the uncondensed document is written next to it as `FRD_full.docx` (the web UI offers it as "Full Word"). The page count is an estimate made without Word, and errs on the long side.
+Nothing is left out at any step. A note under the title says what was condensed, and the uncondensed document is written next to it as `FRD_full.docx` (the web UI offers it as "Full Word"). Large specifications can still exceed 15 pages: a message format with hundreds of elements has hundreds of distinct values, and every one is kept. The page count is an estimate made without Word, and errs on the long side.
 
 ### The FRD template
 
-Every FRD follows the same 21 sections:
+Every FRD has the same nine sections; a section the sources say nothing about says so in one line.
 
 | # | Section | Built from |
 | --- | --- | --- |
-| 1 | Document Information | Project title, `--prepared-by` / **Prepared by**, generation date, version 1.0 (Draft) |
-| 2 | Stakeholder – Document Signoff Authority | People the sources name as approvers |
-| 3 | Team Contact Information | Other named people, with titles and emails as written in the sources |
-| 4 | Revision History | The generated draft |
-| 5 | Objective | Writer |
-| 6 | Overview, with 6.1 Purpose, 6.2 In-Scope, 6.3 Out-of-Scope | Writer and Scope Analyst |
-| 7 | End User Roles | Scope Analyst: role, description, responsibilities, access or restrictions |
-| 8 | Functional Requirements Summary | `FR-001`...: description, priority, module, acceptance criteria, source |
-| 9 | Role-Based Access Summary | Access Analyst: `RBAR-001`... |
-| 10 | Detailed Functional Requirements | Use Case Writer: `10.x Use Case` with user story, roles, preconditions, actions, business rules, expected result, exceptions, traceability |
-| 11 | Role-Based Access Matrix | Access Analyst |
-| 12 | Assumptions (`AS-001`...) and Dependencies (`DEP-001`...) | Specification Analyst |
-| 13 | Status Definitions | Specification Analyst |
-| 14 | Priority Definitions | Fixed definitions, the source-term mapping and counts per priority |
-| 15 | Non-Functional Requirements | Specification Analyst (`NFR-001`...), plus the categories the sources do not cover |
-| 16 | Integration Requirements | Specification Analyst, one table per integrated system |
-| 17 | UI and Interaction Guidelines | Specification Analyst, including any existing UI standard the sources name |
-| 18 | Open Questions and Clarifications | `OQ-001`...: merged from every agent, plus requirements without sources or acceptance criteria and missing sign-off authorities |
-| 19 | Requirements Traceability Matrix | Each FR and RBAR with sources, related use cases and status (Confirmed, Pending clarification, No source: to be confirmed) |
-| 20 | Acceptance Criteria | Every requirement's criteria |
-| 21 | Document Signoff | Approvers, with status Pending |
+| 1 | Introduction | Writer's objective; document title, `--prepared-by` / **Prepared by**, date, version 1.0 (Draft), the source documents (`D1`: file) and any input files not used |
+| 2 | Purpose and Scope, with 2.1 In Scope and 2.2 Out of Scope | Writer and Scope Analyst |
+| 3 | System Overview, with modules, user roles and external interfaces | Writer, Scope Analyst and Specification Analyst |
+| 4 | Functional Requirements | Requirements Consolidator: `FR-001`... per module, with inputs and outputs, expected results, priority and sources |
+| 5 | Business Rules | `BR-001`...: conditions, thresholds, decisions and exceptions with their exact values, and the requirements they apply to |
+| 6 | Validation and Exception Handling | `VR-001`...: field and business validations with the failure handling the sources state |
+| 7 | Input and Output Specifications | Every input and output the requirements name, with the requirements that use it |
+| 8 | Assumptions (`AS-001`...) and Dependencies (`DEP-001`...) | Specification Analyst |
+| 9 | Open Questions | `OQ-001`...: merged from every agent, plus requirements without sources or expected results |
 
-Two appendices follow: the source documents that the references point to, and any input files that were not used. The web preview shows the same document as the Word file.
+How consolidation keeps the document accurate:
+
+- **Citations are derived, not written.** The model refers to the detailed requirements by batch IDs (`R1`, `R2`...); each consolidated item cites exactly the source passages of the detailed requirements it covers. Items that cover nothing are discarded as untraceable.
+- **Priorities are derived.** A consolidated requirement takes the highest priority its detailed requirements state, with that source wording; otherwise "To be confirmed".
+- **Nothing is dropped silently.** A detailed requirement no capability covers is kept as written; business rules, notes and open questions the model did not carry over are kept word for word.
+- **Each item once.** Requirements, rules and validations repeated across batches or modules are merged, and the web preview shows the same document as the Word file.
+
+Earlier versions produced a 21-section document with role-based access rules, an access matrix and one use case per requirement. Those stages (Access Analyst, Use Case Writer) are retired: on a 986-row message specification they took 8.8 of 21 hours and produced 1,121 use cases and 639 access rules.
 
 ## 10. Configuration
 
@@ -327,11 +338,24 @@ Settings are read from `.env` in the project root. `.env` is git-ignored; `.env.
 | Variable | Description | Required |
 |---|---|---|
 | `OPENROUTER_API_KEY` | Your OpenRouter API key | Yes, unless `OLLAMA_MODEL` is set |
-| `OLLAMA_MODEL` | Comma-separated local Ollama models, used when every OpenRouter model fails, or as the only backend when there is no OpenRouter key (for example `qwen2.5:7b`) | Yes, unless `OPENROUTER_API_KEY` is set |
+| `OLLAMA_MODEL` | Comma-separated local Ollama models, used when every OpenRouter model fails, or as the only backend when there is no OpenRouter key (for example `qwen3.5:4b`) | Yes, unless `OPENROUTER_API_KEY` is set |
 | `PRIMARY_MODEL` | OpenRouter model ID tried first (default `google/gemma-4-31b-it:free`) | No |
 | `FALLBACK_MODEL` | Comma-separated OpenRouter model IDs tried in order when the primary fails or is rate-limited | No |
 | `OLLAMA_URL` | Ollama server address (default `http://localhost:11434`) | No |
-| `OLLAMA_NUM_CTX` | Largest context window SpecForge asks Ollama for, in tokens (default `32768`) | No |
+| `OLLAMA_NUM_CTX` | Context window of every local request, in tokens (default `16384`). One fixed value, because changing it between requests makes Ollama reload the model. Keep the model and its context inside GPU memory (see [Choosing a local model](#choosing-a-local-model)) | No |
+| `OLLAMA_NUM_PREDICT` | Longest local reply, in tokens (default `4096`); reserved out of the context window. A JSON reply cut off at this limit is asked again once with all the context the prompt leaves free | No |
+| `OLLAMA_TEMPERATURE` | Sampling temperature (default `0.2`; also used for OpenRouter) | No |
+| `OLLAMA_THINK` | `true` lets reasoning models (Qwen3, Qwen3.5) think before answering. Default `false`: thinking costs thousands of tokens per request | No |
+| `OLLAMA_KEEP_ALIVE` | How long Ollama keeps the model loaded between requests (default `30m`) | No |
+| `OLLAMA_STRUCTURED_OUTPUT` | `true` (default) constrains local replies to the expected JSON schema, with every field required (so small models cannot skip citations or priorities), so no reply needs a repair request | No |
+| `OLLAMA_PARALLEL` | Local requests sent at the same time (default `1`). Raise only with `OLLAMA_NUM_PARALLEL` set on the Ollama server and memory to spare | No |
+| `OLLAMA_OPTIONS` | Extra Ollama options as JSON, passed through unchanged, e.g. `{"top_k": 20, "repeat_penalty": 1.05}` | No |
+| `OLLAMA_TIMEOUT` | Seconds to wait for one local reply (default `1800`) | No |
+| `KEEP_AWAKE` | `true` (default) asks Windows not to sleep while a run is in progress; closing the lid can still sleep the laptop | No |
+| `EXTRACT_BATCH_EXCERPTS` | Excerpts per requirements-extraction request (default `8`). A module's excerpts are split into requests of this size so a module rich in rules never needs a longer reply than `OLLAMA_NUM_PREDICT` allows | No |
+| `LLM_MAX_ATTEMPTS` | Attempts per request before the run fails (default `8`) | No |
+| `LLM_RETRY_BASE_SECONDS` | First wait after every model fails a request; it doubles each time, up to 120 s (default `15`) | No |
+| `DATABASE_URL` | Checkpoint database, e.g. `postgresql+psycopg://user:password@localhost:5432/specforge` (default: SQLite in `.cache/specforge.db`) | No |
 | `PARALLEL_CALLS` | Model requests sent at the same time (default `3`). Free-tier rate limits make more than 3 or 4 slower, not faster | No |
 
 Example (placeholder key):
@@ -340,7 +364,9 @@ Example (placeholder key):
 OPENROUTER_API_KEY=sk-or-v1-...
 PRIMARY_MODEL=nvidia/nemotron-3-super-120b-a12b:free
 FALLBACK_MODEL=google/gemma-4-31b-it:free,nvidia/nemotron-3-ultra-550b-a55b:free
-OLLAMA_MODEL=qwen2.5:7b
+OLLAMA_MODEL=qwen3.5:4b
+OLLAMA_NUM_CTX=20480
+OLLAMA_NUM_PREDICT=6144
 ```
 
 Pipeline defaults (passage size, retrieval depth, context budget, retries, cache) are in [specforge/config.py](specforge/config.py), and the most useful ones can be overridden per run with CLI options.
@@ -351,23 +377,84 @@ Free models come and go on OpenRouter. If a model starts failing with "unavailab
 
 SpecForge can fall back to a model running on your own computer through [Ollama](https://ollama.com):
 
-1. Install Ollama and pull a model that is good at following instructions and writing JSON. `qwen2.5:7b` (about 4.7 GB) runs well on a laptop GPU with 6 GB of memory:
+1. Install Ollama and pull a model that is good at following instructions and writing JSON. `qwen3.5:4b` (about 3.4 GB) fits entirely in a 6 GB laptop GPU with a 20K context (see [Choosing a local model](#choosing-a-local-model)):
    ```bash
-   ollama pull qwen2.5:7b
+   ollama pull qwen3.5:4b
    ```
-2. Add `OLLAMA_MODEL=qwen2.5:7b` to `.env`, and keep Ollama running (it starts with Windows by default).
+2. Add `OLLAMA_MODEL=qwen3.5:4b`, `OLLAMA_NUM_CTX=20480` and `OLLAMA_NUM_PREDICT=6144` to `.env`, and keep Ollama running (it starts with Windows by default).
 
 How the fallback works:
 
 - Every request tries the OpenRouter models first. If all of them fail in a round (rate-limited, unavailable or erroring), the same request goes straight to the local model instead of waiting through the back-off.
 - When OpenRouter reports that the daily free-model limit or the credit balance is used up, or rejects the API key, the rest of the run uses the local model directly.
-- With no `OPENROUTER_API_KEY` at all, every request goes to Ollama.
-- Local replies use Ollama's JSON mode and a context window sized to each prompt, up to `OLLAMA_NUM_CTX`. A prompt too large for that window is not sent, because Ollama would silently cut off its beginning (the instructions). That can happen with very large document sets; raise `OLLAMA_NUM_CTX` if the model and your memory allow it.
+- With no `OPENROUTER_API_KEY` at all, every request goes to Ollama: the CLI and the web page skip the LLM choice and run in Ollama-only mode. To run on Ollama only, comment out `OPENROUTER_API_KEY` in `.env`.
+- Local replies are constrained to the expected JSON schema (`OLLAMA_STRUCTURED_OUTPUT`), use one fixed context window (`OLLAMA_NUM_CTX`) so the model is never reloaded between requests, and have thinking turned off (`OLLAMA_THINK`).
+- At the start of a run, Ollama tokenizes a sample of the documents to measure their characters per token (about 3 for prose, about 2.5 for spreadsheets of codes and XPaths), and batches are sized with that ratio, so prompts never crowd out the reply.
+- Every agent sizes its batches to fit that window: large document sets are read in parts and summarised hierarchically (see [Context management](#context-management)). A prompt that still does not fit is not sent, because Ollama would silently cut off its beginning (the instructions); the log then suggests a larger `OLLAMA_NUM_CTX`.
 - The Stop button also stops a local generation, so a stopped run does not keep the model busy.
 - The local model gets one request at a time, even while OpenRouter requests run in parallel, and `--llm ollama` runs every step one by one.
-- The log and the run summary name the model that answered each request, for example `ollama:qwen2.5:7b answered in 40s`.
+- The log and the run summary name the model that answered each request, for example `ollama:qwen3.5:4b answered in 40s`.
 
-A 7B local model is slower and less thorough than the large hosted models. Expect a full run to take longer, and review its output with that in mind.
+A small local model is slower and less thorough than the large hosted models. Expect a full run to take longer, and review its output with that in mind.
+
+### Choosing a local model
+
+Measured on an RTX 4050 Laptop GPU (6 GB), 16 GB RAM and an i5-13420H, with the three sample documents in `runs/e01a3ac6bc12/inputs` (8 passages) and `benchmarks/compare_frd.py`. Only one model ran at a time; a second process using Ollama with another model makes it swap models on every request, and runs then take many times longer.
+
+| | `qwen2.5:7b`, 32K context, earlier code | `qwen3.5:4b`, 20K context, current code |
+|---|---|---|
+| Wall time | 1,693 s | 487 s |
+| Generation speed | partly on the CPU | 52 tokens/s, fully on the GPU |
+| Model requests | 15 | 15 |
+| Source statements covered by the FRD | 34/53 (64%) | 46-50/53 (87-94%) over two runs |
+| Requirements citing a source / valid citations | 23/23, 100% | 21/21 and 24/24, 100% |
+| Near-duplicate requirements left | 5 | 0-3 (the duplicate check now merges these) |
+| JSON repair requests | 0 | 0 |
+
+How the setting was chosen:
+
+- **GPU fit.** `ollama ps` showed `qwen3.5:4b` 100% on the GPU at 16K and 20K context and 85% at 24K, where speed drops. `qwen2.5:7b` does not fit 6 GB with a 32K context. Pick the largest `OLLAMA_NUM_CTX` that stays at 100% for your model and card.
+- **Reply length.** `OLLAMA_NUM_PREDICT=6144` keeps long JSON replies (specification, consolidation) whole; it is reserved out of the context, so prompts get about 14K tokens.
+- **Thinking off.** Qwen3.5 otherwise writes thousands of reasoning tokens before every answer.
+- **Variance.** A 4B model's output varies from run to run more than a large model's: the second run created an overlapping module and produced duplicates the reviewer missed. The automatic duplicate check, citation check and out-of-scope check catch most of this, but review the FRD before use.
+
+To compare models on your own documents, run the same inputs with each model and compare the outputs:
+```bash
+python benchmarks/compare_frd.py <inputs> <output-a> <output-b> --log <log-a> <log-b>
+```
+
+### Where a local run spends its time
+
+Profiled on a full run over one 986-passage spreadsheet (36 modules, 1,382 requirements) with `qwen3.5:4b` on the hardware above: 883 model requests took 21.1 hours of model time. Everything else (parsing, indexing, retrieval, duplicate checks, rendering) takes under 2 minutes.
+
+| Stage | Requests | Model time |
+|---|---|---|
+| Access rules (stage 9) | 140 | 5.3 h |
+| Coverage sweep (6) | 91 | 5.2 h |
+| Use cases (9) | 289 | 3.5 h |
+| Requirements extraction (5) | 72 | 2.1 h |
+| Quality review (7) / reading (2) | 90 / 96 | 1.9 h each |
+| Refining (8), scope and specifications (3) | 90 / 14 | 0.9 h / 0.2 h |
+
+Generating the reply is 83% of a request; reading the prompt is 2-5 seconds. Generation runs at about 49 tokens/s, close to what the card's memory bandwidth allows for a 3.4 GB model, so the speed-ups come from writing fewer tokens:
+
+- **Fields the pipeline overwrites are not generated.** Ollama's grammar makes the model write every field of the schema, including IDs that are renumbered later and a requirement's module and notes, which the extractor replaces or clears. These were 15% of a requirements reply. `llm.generation_schema` leaves them out of the local model's grammar; replies are still validated against the full models. On six real extraction prompts: 23,719 → 15,845 output tokens and 516 → 338 s, with cut-off (runaway) replies down from 3 of 9 to 0 of 9 over repeated samples.
+- **Word export** sets the table cell style directly instead of through python-docx's style lookup: FRD.docx for this run 31.8 → 10.1 s, byte-identical output.
+
+Ollama server settings, measured with `benchmarks/llm_bench.py` on four real use-case prompts:
+
+| Setting | Output tokens/s (all requests) | Model memory | Result |
+|---|---|---|---|
+| Defaults (flash attention automatic, 1 slot) | 45 | 3.44 GB, all on the GPU | Use this |
+| `OLLAMA_FLASH_ATTENTION=0` | 36 | 8.56 GB, spills out of VRAM | Do not turn it off |
+| `OLLAMA_NUM_PARALLEL=2`, `OLLAMA_PARALLEL=2` | 22 | 4.88 GB, part on the CPU | Two 20K contexts do not fit 6 GB |
+| The same with `OLLAMA_KV_CACHE_TYPE=q8_0` | 55 | 4.23 GB, part on the CPU | +22%, but a quantized context cache; not evaluated for quality, so not the default |
+
+To measure on your own runs (prompts are rebuilt from the latest completed run's checkpoints):
+```bash
+python benchmarks/llm_bench.py runs/<job>/inputs --stage extract --n 6            # or consolidate; --parallel 2
+python benchmarks/cpu_stages.py runs/<job>/inputs                                 # parsing, retrieval, rendering
+```
 
 ### When Ollama is not found
 
@@ -378,11 +465,41 @@ If `OLLAMA_MODEL` is set but Ollama is not installed or not running, the log sho
    - **macOS:** download the app from [ollama.com/download/mac](https://ollama.com/download/mac), move it to Applications and open it.
    - **Linux:** run `curl -fsSL https://ollama.com/install.sh | sh`.
 2. Check the installation: `ollama --version`.
-3. Download a model: `ollama pull qwen2.5:7b`. Other models are listed at [ollama.com/library](https://ollama.com/library).
+3. Download a model: `ollama pull qwen3.5:4b`. Other models are listed at [ollama.com/library](https://ollama.com/library).
 4. Confirm the model is there: `ollama list`.
 5. Confirm the server is running: open http://localhost:11434 in a browser, which should say "Ollama is running". If it does not, start it with `ollama serve` or open the Ollama app.
-6. Add `OLLAMA_MODEL=qwen2.5:7b` to `.env`. Set `OLLAMA_URL` only if Ollama runs on another host or port.
+6. Add `OLLAMA_MODEL=qwen3.5:4b` to `.env`. Set `OLLAMA_URL` only if Ollama runs on another host or port.
 7. Run SpecForge again. The log names the local model when it answers.
+
+### Checkpoints and resume
+
+Every run is checkpointed in the database, so a failure costs only the work that was in progress:
+
+- **Run identity.** A run is identified by the SHA-256 of its input files' content (in processing order) plus every setting and prompt version that changes what the model is asked. Uploading the same documents again, from any folder or as a new web job, finds the same run.
+- **Stages.** Each of the ten stages is stored with its status (`PENDING`, `IN_PROGRESS`, `COMPLETED`, `FAILED`, `RETRYING`), attempts, start and end time, duration and output. A completed stage is restored instead of rerun.
+- **Model requests.** Each request is stored under a hash of its prompt with its status, attempts, model and reply. Inside a stage that is rerun, requests that already succeeded are not sent again; only failed or unfinished ones are.
+- **Retries.** A failing request is retried with exponential backoff (`LLM_RETRY_BASE_SECONDS`, doubling to 120 s, `LLM_MAX_ATTEMPTS` attempts) and each failed attempt is recorded (`RETRYING`).
+- **Transactions.** A stage's output is written in the same transaction that marks it `COMPLETED`, and rows are keyed by (run, stage) and (run, request), so retries update a row instead of adding duplicates.
+- **Crashes and restarts.** A running run refreshes a heartbeat every 20 seconds. When the web server starts, runs whose heartbeat stopped (crash, kill, power loss) are marked `FAILED`, and their jobs show **Resume**. A run whose heartbeat is still fresh in another process is not taken over.
+- **Resuming.** Use **Resume** in the web UI (`POST /api/jobs/{id}/resume`), upload the same documents again, or rerun the same CLI command. The log says which stages were restored, e.g. `Resuming run 3f9c1a2b: stages 1, 2, 3, 4, 5, 6, 7 already completed`. `--no-cache` starts a new run instead.
+
+Inspect checkpoints with any SQL client, for example:
+
+```sql
+SELECT stage, name, status, attempts, duration_ms FROM stage_runs WHERE run_id = '<run id>' ORDER BY stage;
+SELECT status, count(*) FROM task_runs WHERE run_id = '<run id>' GROUP BY status;
+```
+
+### Context management
+
+The local model has a much smaller context window than the hosted models, so SpecForge never sends the whole document set at once and never cuts a prompt to fit:
+
+- **Section-aware chunking.** Word headings (and Markdown `#` headings) split documents into sections. Passages never cross a section boundary, start with their heading path (`[Section: Billing > Refunds]`), and small neighbouring sections share a passage. Word tables stay where they appear in the document.
+- **Hierarchical summarisation.** When the documents do not fit the analysts' context, the Document Reader writes notes on each part (whole documents or runs of sections, sized to the context window). If those notes are still too large, the Document Consolidator merges consecutive groups level by level until they fit. Every note keeps its excerpt IDs.
+- **Persistent project context.** The project's purpose, scope, roles and modules from the scope analysis go into every prompt that works on retrieved passages (extraction, coverage sweep, review, refinement, consolidation), so a module's requirements are written with the whole project in view.
+- **Retrieval for detail.** Later stages retrieve the original passages for each module or batch (BM25 plus embeddings), so the summary steers the analysis but never replaces the sources.
+- **Budget-sized batches.** The coverage sweep, review, refinement and consolidation batches are sized to the context window; the list of existing requirements given to the coverage sweep shrinks to titles when it would crowd out the passages.
+- **Duplicates.** Besides the Reviewer's merges, requirements whose wording is at least 80% identical are merged without a model request, unless their values or negations differ.
 
 ## 11. API Documentation
 
@@ -395,23 +512,44 @@ The web server's API is used by the web UI and can be called directly. It has no
 | GET | `/api/jobs/{job_id}` | Job status; when done, also the FRD JSON and the HTML preview |
 | GET | `/api/jobs/{job_id}/events` | Server-Sent Events stream of status and log events |
 | POST | `/api/jobs/{job_id}/cancel` | Stop a queued or running job |
+| POST | `/api/jobs/{job_id}/resume` | Run a failed, stopped or interrupted job again from its saved inputs; completed stages and model requests are reused |
 | GET | `/api/jobs/{job_id}/download/{fmt}` | Download the FRD as `docx`, `md` or `json` |
 
 - **POST `/api/jobs`** takes `multipart/form-data`: `files` (one or more), `paths` (optional, one relative path per file in the same order, for folder uploads), and optional `title` and `prepared_by` (up to 120 characters). Limits: 200 files, 25 MB per file and 200 MB in total. Errors: `400` too many files, mismatched paths or no usable files; `413` a file or the upload is too large.
-- **GET `/api/jobs/{job_id}`** returns `id`, `title`, `files`, `status` (`queued`, `running`, `done`, `error` or `cancelled`), `stage`, `error` and `created`, plus `frd` and `preview` when the job is done. `404` means the job is unknown, for example after a server restart.
+- **GET `/api/jobs/{job_id}`** returns `id`, `title`, `files`, `status` (`queued`, `running`, `done`, `error` or `cancelled`), `stage`, `error` and `created`, `resumable`, plus `frd`, `preview` and `full` when the job is done. Jobs are saved in the database, so they survive a server restart; a job that was running when the server stopped comes back as `error` with `resumable: true`.
+- **POST `/api/jobs/{job_id}/resume`** returns `409` unless the job failed or was stopped, and `410` when its uploaded files are gone.
 - **GET `/api/jobs/{job_id}/events`** sends events of type `status` or `log`, each with an `id`; a reconnect with `Last-Event-ID` resumes where it left off.
 - **GET `/api/jobs/{job_id}/download/{fmt}`** returns `409` while the FRD is not ready.
 
-Jobs run one at a time, because free-tier models are rate-limited per account. The job list is kept in memory and resets when the server restarts; uploaded files and results stay under `runs/<job-id>/`.
+Jobs run one at a time, because free-tier models are rate-limited per account and a local GPU serves one model. The job list is stored in the checkpoint database; uploaded files and results stay under `runs/<job-id>/`.
 
 ## 12. Testing
 
-There is no automated test suite yet. Run these checks before committing:
+The automated tests use a scripted stand-in for the model and a throwaway SQLite database, so they need neither Ollama nor PostgreSQL and run in about 15 seconds:
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest tests
+```
+
+| File | What it covers |
+|---|---|
+| `tests/test_recovery.py` | Every stage checkpointed; a failed run resumes from the last completed stage; a re-upload of finished documents makes no model requests; changed documents start a new run; retries never duplicate rows or requirements; a stopped run resumes; a crashed run is recovered and resumed; `--no-cache` starts fresh |
+| `tests/test_context.py` | Section-aware chunking; every prompt fits a small context window with hierarchical summaries; project context in retrieval prompts; duplicate detection and its guards |
+| `tests/test_web.py` | Upload and re-upload; a job interrupted by a server restart resumes; resume is refused for running or finished jobs |
+
+Before committing, also run:
 
 ```bash
 python -m specforge.prompts check                      # prompt files, versions, secrets and README sync
 python -m specforge <folder-with-test-documents> --check   # input collection and text extraction, no model calls
 python -m specforge <small-document-set> -o output/test    # full run through every agent
+```
+
+To compare models or versions on the same inputs (coverage of source statements, citation validity, duplicates, timings):
+
+```bash
+python benchmarks/compare_frd.py <inputs> <output-dir-1> <output-dir-2> --log <run-log-1> <run-log-2>
 ```
 
 - The full run uses free-tier requests. Replies are cached, so rerunning the same input is fast and free.
@@ -423,7 +561,7 @@ No screenshots or demo recording have been added yet. To see SpecForge working, 
 
 - **Upload**: drop zone and folder picker, the file list, project name and **Prepared by** fields.
 - **Progress**: the ten stages, the current step, elapsed time and the **Stop** button.
-- **Result**: counts of requirements, access requirements, use cases and open questions, the rendered FRD with a contents sidebar, and Word, Markdown and JSON downloads.
+- **Result**: counts of requirements, business rules, validations and open questions, the rendered FRD with a contents sidebar, and Word, Markdown and JSON downloads.
 
 ## 14. Security
 
@@ -440,13 +578,13 @@ No screenshots or demo recording have been added yet. To see SpecForge working, 
 
 - OpenRouter free models allow 50 requests per day (1,000 per day once the account has $10 of credit). A typical run makes roughly `modules + 8` calls, about 12 to 20. When every model is rate-limited, the client uses the local Ollama model if one is configured, and otherwise backs off before giving up; retrying resumes from cached steps.
 - Free OpenRouter models are withdrawn without notice and then fail with HTTP 404; replace them in `.env`.
-- The web server keeps jobs in memory, so the job list resets on restart (results stay under `runs/`).
 - The web UI has no authentication and runs one job at a time.
 - Scanned PDFs without a text layer cannot be read; OCR them first.
 - Only `.pdf`, `.docx`, `.xlsx`, `.md` and `.txt` inputs are supported. Older `.xls` workbooks must be saved as `.xlsx` first, and password-protected workbooks cannot be read. Excel formulas are read as the value Excel last calculated.
 - The embedding model and stop-word list are English, so retrieval works best on English documents.
-- Very large document sets can exceed the Ollama context window; those prompts are not sent to the local model.
-- A 7B local model is slower and less thorough than the hosted models.
+- Very large document sets are summarised hierarchically for the scope and specification analysis, so those two sections rest on notes rather than the full text; the requirements themselves are still extracted from the original passages.
+- A 4B to 7B local model is slower and less thorough than the hosted models; review its output with that in mind.
+- Checkpoints are reused only for identical inputs and settings. Editing one document starts a new run (cached model replies still make unchanged requests instant).
 - The page limit cannot drop requirements, so an FRD with several hundred of them can still exceed it after every condensing step; the run then logs a warning with the estimated length.
 
 ## 16. Future Enhancements
@@ -617,13 +755,15 @@ These are sent to the model by the application. Templates are filled with `str.f
 | `document_reader` | [1.1.0](prompts/runtime/document_reader/1.1.0.toml) | template | For document sets larger than full_context_words, condenses each part into dense notes under fixed FRD headings, keeping excerpt IDs so later agents can still cite sources. Not called when the whole set fits the context budget. | specforge/agents.py: document_reader() | Plain-text notes (LLM.complete) |
 | `scope_analyst` | [2.0.0](prompts/runtime/scope_analyst/2.0.0.toml) | template | Establishes the project context from the whole material (or the reader's notes): title, purpose, scope in and out, user roles with responsibilities and access, named people and sign-off authorities, open questions, and the functional modules with search queries in the documents' own vocabulary. | specforge/agents.py: scope_analyst() | JSON validated as models.ProjectContext |
 | `specification_analyst` | [1.0.0](prompts/runtime/specification_analyst/1.0.0.toml) | template | Captures the FRD's supporting sections from the whole material: assumptions, dependencies, workflow statuses, non-functional requirements, integrations, UI guidelines and any existing UI standard, plus open questions in these areas. | specforge/agents.py: specification_analyst() | JSON validated as models.Specification |
-| `requirements_extractor` | [2.0.0](prompts/runtime/requirements_extractor/2.0.0.toml) | template | Runs once per module on the passages retrieved for it and extracts every supported functional requirement, one behaviour each, with priority, acceptance criteria and citations. | specforge/agents.py: requirements_extractor() | JSON validated as models.RequirementList |
-| `coverage_sweep` | [2.0.0](prompts/runtime/coverage_sweep/2.0.0.toml) | template | Re-reads passages that no requirement cites yet and extracts only the requirements the existing set misses, assigning each to a module. | specforge/agents.py: coverage_sweep() | JSON validated as models.RequirementList |
-| `reviewer` | [2.0.0](prompts/runtime/reviewer/2.0.0.toml) | template | Reviews the numbered requirement set as a whole and reports duplicates to merge, requirements that are ambiguous, conflicting, incomplete or untestable, and open questions for stakeholders. | specforge/agents.py: reviewer() | JSON validated as models.Review |
-| `refiner` | [2.0.0](prompts/runtime/refiner/2.0.0.toml) | template | Rewrites only the requirements the reviewer flagged, using their cited and related passages; issues the sources cannot resolve are explained in notes for stakeholders. | specforge/agents.py: refiner() | JSON validated as models.RequirementList |
-| `access_analyst` | [1.0.0](prompts/runtime/access_analyst/1.0.0.toml) | template | Defines role-based access: testable authorization requirements (RBAR) and a matrix of each role's scope, allowed actions and restrictions, consistent with the functional requirements and supported by the sources. | specforge/agents.py: access_analyst() | JSON validated as models.AccessModel |
-| `use_case_writer` | [1.0.0](prompts/runtime/use_case_writer/1.0.0.toml) | template | Expands the final functional requirements into detailed use cases: user story, roles, preconditions, step-by-step actions, business rules, expected result, exception handling and source traceability. | specforge/agents.py: use_case_writer() | JSON validated as models.UseCaseList |
+| `requirements_extractor` | [2.2.0](prompts/runtime/requirements_extractor/2.2.0.toml) | template | Runs once per module on the passages retrieved for it and extracts every supported functional requirement, one behaviour each, with priority, acceptance criteria and citations. | specforge/agents.py: requirements_extractor() | JSON validated as models.RequirementList |
+| `coverage_sweep` | [2.2.0](prompts/runtime/coverage_sweep/2.2.0.toml) | template | Re-reads passages that no requirement cites yet and extracts only the requirements the existing set misses, assigning each to a module. | specforge/agents.py: coverage_sweep() | JSON validated as models.RequirementList |
+| `reviewer` | [2.1.0](prompts/runtime/reviewer/2.1.0.toml) | template | Reviews the numbered requirement set as a whole and reports duplicates to merge, requirements that are ambiguous, conflicting, incomplete or untestable, and open questions for stakeholders. | specforge/agents.py: reviewer() | JSON validated as models.Review |
+| `refiner` | [2.2.0](prompts/runtime/refiner/2.2.0.toml) | template | Rewrites only the requirements the reviewer flagged, using their cited and related passages; issues the sources cannot resolve are explained in notes for stakeholders. | specforge/agents.py: refiner() | JSON validated as models.RequirementList |
+| `requirements_consolidator` | [1.0.0](prompts/runtime/requirements_consolidator/1.0.0.toml) | template | Condenses one batch of a module's detailed requirements into the concise FRD's capability-level functional requirements, business rules, validations with their failure handling, and merged open questions, each listing the detailed requirements it covers. | specforge/agents.py: consolidate() | JSON validated as models.Consolidation |
 | `writer` | [2.0.0](prompts/runtime/writer/2.0.0.toml) | template | Writes the Objective (initiative and document purpose, and how each audience uses the document), the Overview and the Purpose of the Initiative from the project context and final requirements, without adding features. | specforge/agents.py: writer() | JSON validated as models.Summary |
+| `access_analyst` | [1.0.0](prompts/runtime/access_analyst/1.0.0.toml) | template | Defines role-based access: testable authorization requirements (RBAR) and a matrix of each role's scope, allowed actions and restrictions, consistent with the functional requirements and supported by the sources. | Retired in dev-18 (concise FRD): the 8-section FRD has no role-based access sections; replaced by requirements_consolidator | JSON validated as models.AccessModel |
+| `use_case_writer` | [1.1.0](prompts/runtime/use_case_writer/1.1.0.toml) | template | Expands the final functional requirements into detailed use cases: user story, roles, preconditions, step-by-step actions, business rules, expected result, exception handling and source traceability. | Retired in dev-18 (concise FRD): the 8-section FRD has no use case section; replaced by requirements_consolidator | JSON validated as models.UseCaseList |
+| `document_consolidator` | [1.1.0](prompts/runtime/document_consolidator/1.1.0.toml) | template | Hierarchical summarization: merges the Document Reader's notes on several parts into one set of notes when all the notes together are still too large for the analysts' context, without losing requirements, rules, values or excerpt IDs. | specforge/agents.py: _consolidate() | Plain-text notes (LLM.complete) |
 | `json_repair` | [1.0.0](prompts/runtime/json_repair/1.0.0.toml) | template | Sent back to the model when a reply is not valid JSON or does not match the expected schema, asking it to fix the structure without dropping content. | specforge/llm.py: LLM.complete_json() | Corrected JSON in the originally requested shape |
 | `grounding` | [1.1.0](prompts/runtime/grounding/1.1.0.toml) | fragment | Shared instruction that keeps every agent tied to the source material: no invented features, values, roles, people or rules; empty fields where the sources are silent; source terminology preserved; conflicts reported as open questions. | Inserted as {grounding} into every agent template except the writer and JSON repair | Text fragment |
 | `priority_rules` | [1.0.0](prompts/runtime/priority_rules/1.0.0.toml) | fragment | Shared rule for assigning Critical, High, Medium or Low only when the sources support it, mapping MoSCoW-style and P1-P3 terms, and recording the source wording; otherwise To be confirmed. | Inserted as {priority_rules} into requirements_extractor, coverage_sweep, refiner and access_analyst | Text fragment |
@@ -733,21 +873,23 @@ Return only a JSON object of this shape:
 </details>
 
 <details>
-<summary><code>requirements_extractor</code> v2.0.0: Agent 4: Requirements Extractor</summary>
+<summary><code>requirements_extractor</code> v2.2.0: Agent 4: Requirements Extractor</summary>
 
 **Purpose:** Runs once per module on the passages retrieved for it and extracts every supported functional requirement, one behaviour each, with priority, acceptance criteria and citations.  
 **Used by:** specforge/agents.py: requirements_extractor()  
-**Variables:** `{module}`, `{title}`, `{description}`, `{others}`, `{fields}`, `{priority_rules}`, `{grounding}`, `{excerpts}`  
+**Variables:** `{module}`, `{title}`, `{description}`, `{others}`, `{fields}`, `{priority_rules}`, `{grounding}`, `{excerpts}`, `{project_context}`  
 **Output:** JSON validated as models.RequirementList  
-**File:** [prompts/runtime/requirements_extractor/2.0.0.toml](prompts/runtime/requirements_extractor/2.0.0.toml)
+**File:** [prompts/runtime/requirements_extractor/2.2.0.toml](prompts/runtime/requirements_extractor/2.2.0.toml)
 
 ```text
 You are a business analyst writing the functional requirements for the "{module}" module of {title}.
 
+{project_context}
+
 Module scope: {description}
 Other modules (leave their requirements to them): {others}
 
-Extract every functional requirement for this module that the source excerpts support. A functional requirement is a behaviour the system must perform. Split compound statements so each requirement covers one behaviour. When several excerpts state the same requirement, or a later comment, email or change request clarifies it, write it once in its clarified form and cite every supporting excerpt. Put authorization conditions (who may view, create, change or approve something) in business_rules.
+Extract every functional requirement for this module that the source excerpts support. A functional requirement is a behaviour the system must perform. Split compound statements so each requirement covers one behaviour. When several excerpts state the same requirement, or a later comment, email or change request clarifies it, write it once in its clarified form and cite every supporting excerpt. Put authorization conditions (who may view, create, change or approve something) in business_rules. Anything the project context lists as out of scope (for example a future roadmap item) is not a requirement of this document: do not write a requirement for it.
 
 {fields}
 
@@ -765,16 +907,18 @@ SOURCE EXCERPTS:
 </details>
 
 <details>
-<summary><code>coverage_sweep</code> v2.0.0: Agent 5: Coverage Sweep</summary>
+<summary><code>coverage_sweep</code> v2.2.0: Agent 5: Coverage Sweep</summary>
 
 **Purpose:** Re-reads passages that no requirement cites yet and extracts only the requirements the existing set misses, assigning each to a module.  
 **Used by:** specforge/agents.py: coverage_sweep()  
-**Variables:** `{title}`, `{modules}`, `{fields}`, `{priority_rules}`, `{grounding}`, `{existing}`, `{excerpts}`  
+**Variables:** `{title}`, `{modules}`, `{fields}`, `{priority_rules}`, `{grounding}`, `{existing}`, `{excerpts}`, `{project_context}`  
 **Output:** JSON validated as models.RequirementList  
-**File:** [prompts/runtime/coverage_sweep/2.0.0.toml](prompts/runtime/coverage_sweep/2.0.0.toml)
+**File:** [prompts/runtime/coverage_sweep/2.2.0.toml](prompts/runtime/coverage_sweep/2.2.0.toml)
 
 ```text
 You are a business analyst checking that the FRD for {title} misses nothing.
+
+{project_context}
 
 No requirement cites the excerpts below yet. Many may be background with no requirements in them. Extract only the functional requirements they contain that the existing requirements do not already cover, and assign each to the best-fitting module: {modules}.
 
@@ -783,6 +927,7 @@ No requirement cites the excerpts below yet. Many may be background with no requ
 
 {priority_rules}
 
+Anything the project context lists as out of scope (for example a future roadmap item) is not a requirement of this document: do not write a requirement for it.
 {grounding} Returning an empty list is fine when there is nothing new.
 
 Return only a JSON object of this shape:
@@ -798,16 +943,18 @@ UNCITED EXCERPTS:
 </details>
 
 <details>
-<summary><code>reviewer</code> v2.0.0: Agent 6: Reviewer</summary>
+<summary><code>reviewer</code> v2.1.0: Agent 6: Reviewer</summary>
 
 **Purpose:** Reviews the numbered requirement set as a whole and reports duplicates to merge, requirements that are ambiguous, conflicting, incomplete or untestable, and open questions for stakeholders.  
 **Used by:** specforge/agents.py: reviewer()  
-**Variables:** `{title}`, `{requirements}`  
+**Variables:** `{title}`, `{requirements}`, `{project_context}`  
 **Output:** JSON validated as models.Review  
-**File:** [prompts/runtime/reviewer/2.0.0.toml](prompts/runtime/reviewer/2.0.0.toml)
+**File:** [prompts/runtime/reviewer/2.1.0.toml](prompts/runtime/reviewer/2.1.0.toml)
 
 ```text
 You are a requirements quality reviewer for the FRD of {title}.
+
+{project_context}
 
 Review the requirements below as a set and report:
 1. merges: requirements that describe the same behaviour or rule, even when worded differently or placed in different modules. Name the one to keep and the ones to drop.
@@ -828,26 +975,29 @@ REQUIREMENTS:
 </details>
 
 <details>
-<summary><code>refiner</code> v2.0.0: Agent 7: Refiner</summary>
+<summary><code>refiner</code> v2.2.0: Agent 7: Refiner</summary>
 
 **Purpose:** Rewrites only the requirements the reviewer flagged, using their cited and related passages; issues the sources cannot resolve are explained in notes for stakeholders.  
 **Used by:** specforge/agents.py: refiner()  
-**Variables:** `{priority_rules}`, `{grounding}`, `{flagged}`, `{excerpts}`  
+**Variables:** `{priority_rules}`, `{grounding}`, `{flagged}`, `{excerpts}`, `{project_context}`  
 **Output:** JSON validated as models.RequirementList  
-**File:** [prompts/runtime/refiner/2.0.0.toml](prompts/runtime/refiner/2.0.0.toml)
+**File:** [prompts/runtime/refiner/2.2.0.toml](prompts/runtime/refiner/2.2.0.toml)
 
 ```text
 You are a business analyst fixing requirements that a reviewer flagged.
 
+{project_context}
+
 For each requirement below, rewrite it to resolve the reviewer's note using the source excerpts: make it specific, testable and unambiguous, add the missing rule or value, and make its acceptance criteria measurable. Keep its id.
 If the sources cannot resolve the issue (for example two sources conflict), keep the best supported wording and put a one-sentence explanation in "notes" so a stakeholder can decide. Do not resolve the conflict yourself.
+Leave "notes" empty when the issue is resolved. Every note becomes an open question for stakeholders, so never use it to describe what you changed or to quote the sources.
 
 {priority_rules}
 
 {grounding}
 
 Return only a JSON object of this shape, with one entry per flagged requirement:
-{{"requirements": [{{"id": "FR-001", "title": "", "description": "The system shall ...", "actor": "", "priority": "To be confirmed", "priority_basis": "", "inputs": [], "outputs": [], "business_rules": [], "acceptance_criteria": [], "sources": ["D1-001"], "notes": ["..."]}}]}}
+{{"requirements": [{{"id": "FR-001", "title": "", "description": "The system shall ...", "actor": "", "priority": "To be confirmed", "priority_basis": "", "inputs": [], "outputs": [], "business_rules": [], "acceptance_criteria": [], "sources": ["D1-001"], "notes": []}}]}}
 
 FLAGGED REQUIREMENTS (with reviewer notes):
 {flagged}
@@ -859,10 +1009,76 @@ SOURCE EXCERPTS:
 </details>
 
 <details>
+<summary><code>requirements_consolidator</code> v1.0.0: Agent 8: Requirements Consolidator</summary>
+
+**Purpose:** Condenses one batch of a module's detailed requirements into the concise FRD's capability-level functional requirements, business rules, validations with their failure handling, and merged open questions, each listing the detailed requirements it covers.  
+**Used by:** specforge/agents.py: consolidate()  
+**Variables:** `{title}`, `{project_context}`, `{module}`, `{description}`, `{max_requirements}`, `{grounding}`, `{requirements}`  
+**Output:** JSON validated as models.Consolidation  
+**File:** [prompts/runtime/requirements_consolidator/1.0.0.toml](prompts/runtime/requirements_consolidator/1.0.0.toml)
+
+```text
+You are a senior business analyst condensing detailed requirements into a concise Functional Requirements Document for {title}.
+
+{project_context}
+
+Below are detailed requirements already extracted from the sources for the module "{module}" ({description}). Each has an id (R1, R2, ...). Their notes and open_questions are issues raised earlier that are not resolved. Rewrite them as the content of a concise FRD:
+
+1. requirements: at most {max_requirements} functional requirements, each describing one business capability: what the system does, including its processing, in one or two "The system shall ..." sentences (description); the data it takes and produces (inputs, outputs); and 1-3 expected results a tester can check. Merge detailed requirements that are steps, fields or checks of the same capability, and write fewer requirements when they all belong to one capability. Never merge behaviours with different purposes.
+2. business_rules: the conditions, thresholds, decision logic, calculations and exceptions that govern those capabilities. Keep every value, limit, code and condition exactly as written. When several detailed requirements apply the same kind of rule to different elements, write one rule that lists each element with its own value, for example "Maximum lengths: Name 140, Street Name 70, Town Name 35 characters."
+3. validations: field and business validations (mandatory elements, formats, lengths, code lists, multiplicity, cross-field checks). In on_failure, give the rejection, error code or exception handling the requirements state; leave it empty when they do not state one. Group checks of the same kind as for business rules, keeping every element and value.
+4. open_questions: the notes and open questions given with the requirements, with duplicates merged into one question, and any conflict, gap or ambiguity among these requirements that a stakeholder must decide. Do not answer them yourself.
+
+In every item, "covers" lists the ids of all the detailed requirements it is based on. Every detailed requirement must be covered by a functional requirement, and every rule, value and validation they contain must appear in business_rules or validations. Do not put the same rule in both. Do not add a rule, value, validation, error handling or behaviour the detailed requirements do not state.
+
+{grounding}
+
+Return only a JSON object of this shape:
+{{"requirements": [{{"title": "", "description": "The system shall ...", "inputs": [], "outputs": [], "expected_results": [], "covers": ["R1", "R2"]}}],
+ "business_rules": [{{"rule": "", "covers": ["R1"]}}],
+ "validations": [{{"check": "", "on_failure": "", "covers": ["R2"]}}],
+ "open_questions": [{{"question": "", "covers": ["R3"]}}]}}
+
+DETAILED REQUIREMENTS:
+{requirements}
+```
+
+</details>
+
+<details>
+<summary><code>writer</code> v2.0.0: Agent 10: Writer</summary>
+
+**Purpose:** Writes the Objective (initiative and document purpose, and how each audience uses the document), the Overview and the Purpose of the Initiative from the project context and final requirements, without adding features.  
+**Used by:** specforge/agents.py: writer()  
+**Variables:** `{title}`, `{purpose}`, `{scope}`, `{requirements}`  
+**Output:** JSON validated as models.Summary  
+**File:** [prompts/runtime/writer/2.0.0.toml](prompts/runtime/writer/2.0.0.toml)
+
+```text
+You are a technical writer finishing the Functional Requirements Document for {title}.
+
+Project purpose: {purpose}
+In scope: {scope}
+
+REQUIREMENTS BY MODULE:
+{requirements}
+
+Based only on the information above, and adding no new features, write for business readers:
+- objective: a paragraph stating the objective of the initiative and the purpose of this document, then a paragraph on how stakeholders, developers, testers, reviewers and approvers will use it. Separate the paragraphs with a blank line.
+- overview: a concise overview of the proposed system or initiative and its main capabilities.
+- initiative_purpose: the business purpose of the initiative and its expected outcome.
+
+Return only a JSON object of this shape:
+{{"objective": "", "overview": "", "initiative_purpose": ""}}
+```
+
+</details>
+
+<details>
 <summary><code>access_analyst</code> v1.0.0: Agent 8: Access Analyst</summary>
 
 **Purpose:** Defines role-based access: testable authorization requirements (RBAR) and a matrix of each role's scope, allowed actions and restrictions, consistent with the functional requirements and supported by the sources.  
-**Used by:** specforge/agents.py: access_analyst()  
+**Used by:** Retired in dev-18 (concise FRD): the 8-section FRD has no role-based access sections; replaced by requirements_consolidator  
 **Variables:** `{title}`, `{roles}`, `{requirements}`, `{priority_rules}`, `{grounding}`, `{excerpts}`  
 **Output:** JSON validated as models.AccessModel  
 **File:** [prompts/runtime/access_analyst/1.0.0.toml](prompts/runtime/access_analyst/1.0.0.toml)
@@ -897,16 +1113,18 @@ SOURCE EXCERPTS:
 </details>
 
 <details>
-<summary><code>use_case_writer</code> v1.0.0: Agent 9: Use Case Writer</summary>
+<summary><code>use_case_writer</code> v1.1.0: Agent 9: Use Case Writer</summary>
 
 **Purpose:** Expands the final functional requirements into detailed use cases: user story, roles, preconditions, step-by-step actions, business rules, expected result, exception handling and source traceability.  
-**Used by:** specforge/agents.py: use_case_writer()  
-**Variables:** `{title}`, `{roles}`, `{statuses}`, `{grounding}`, `{requirements}`, `{excerpts}`  
+**Used by:** Retired in dev-18 (concise FRD): the 8-section FRD has no use case section; replaced by requirements_consolidator  
+**Variables:** `{title}`, `{roles}`, `{statuses}`, `{grounding}`, `{requirements}`, `{excerpts}`, `{project_context}`  
 **Output:** JSON validated as models.UseCaseList  
-**File:** [prompts/runtime/use_case_writer/1.0.0.toml](prompts/runtime/use_case_writer/1.0.0.toml)
+**File:** [prompts/runtime/use_case_writer/1.1.0.toml](prompts/runtime/use_case_writer/1.1.0.toml)
 
 ```text
 You are a business analyst writing the detailed use cases of the Functional Requirements Document for {title}.
+
+{project_context}
 
 User roles: {roles}
 Workflow statuses: {statuses}
@@ -939,30 +1157,29 @@ SOURCE EXCERPTS:
 </details>
 
 <details>
-<summary><code>writer</code> v2.0.0: Agent 10: Writer</summary>
+<summary><code>document_consolidator</code> v1.1.0: Agent 1b: Document Consolidator</summary>
 
-**Purpose:** Writes the Objective (initiative and document purpose, and how each audience uses the document), the Overview and the Purpose of the Initiative from the project context and final requirements, without adding features.  
-**Used by:** specforge/agents.py: writer()  
-**Variables:** `{title}`, `{purpose}`, `{scope}`, `{requirements}`  
-**Output:** JSON validated as models.Summary  
-**File:** [prompts/runtime/writer/2.0.0.toml](prompts/runtime/writer/2.0.0.toml)
+**Purpose:** Hierarchical summarization: merges the Document Reader's notes on several parts into one set of notes when all the notes together are still too large for the analysts' context, without losing requirements, rules, values or excerpt IDs.  
+**Used by:** specforge/agents.py: _consolidate()  
+**Variables:** `{groups}`, `{grounding}`, `{notes}`, `{max_words}`  
+**Output:** Plain-text notes (LLM.complete)  
+**File:** [prompts/runtime/document_consolidator/1.1.0.toml](prompts/runtime/document_consolidator/1.1.0.toml)
 
 ```text
-You are a technical writer finishing the Functional Requirements Document for {title}.
+You are a business analyst merging notes that colleagues wrote on {groups} consecutive parts of one project's source documents.
 
-Project purpose: {purpose}
-In scope: {scope}
+Rewrite them as one set of notes under the same headings: Purpose and goals; Users, roles and permissions; People, approvers and contacts; Features and behaviours; Business rules and exact values; Priorities; Workflow statuses; Data and records; Integrations and external systems; User interface; Non-functional needs and constraints; Assumptions and dependencies; Explicitly out of scope; Open issues or conflicts.
 
-REQUIREMENTS BY MODULE:
-{requirements}
+- Keep every distinct requirement, business rule, exact value, limit, role, workflow step, dependency, constraint and domain term, in the documents' own words.
+- Merge points that say the same thing into one, keeping all of their excerpt IDs, e.g. [D1-004, D2-017].
+- When parts contradict each other, keep both statements and list the conflict under "Open issues or conflicts" with both IDs.
+- Shorten wording, never facts: drop repetition and filler, not content. Every point keeps its excerpt IDs in brackets.
+- Keep the merged notes under about {max_words} words. To fit, combine points that share a rule (for example many fields or codes with the same constraint) into one point listing them all with all their excerpt IDs, instead of leaving any rule out.
 
-Based only on the information above, and adding no new features, write for business readers:
-- objective: a paragraph stating the objective of the initiative and the purpose of this document, then a paragraph on how stakeholders, developers, testers, reviewers and approvers will use it. Separate the paragraphs with a blank line.
-- overview: a concise overview of the proposed system or initiative and its main capabilities.
-- initiative_purpose: the business purpose of the initiative and its expected outcome.
+{grounding}
 
-Return only a JSON object of this shape:
-{{"objective": "", "overview": "", "initiative_purpose": ""}}
+NOTES:
+{notes}
 ```
 
 </details>
@@ -1057,11 +1274,13 @@ Requests that shaped the current codebase, in order; requests that were later re
 | `dev-09-stop-button` | [1.0.0](prompts/development/dev-09-stop-button/1.0.0.toml), [1.1.0](prompts/development/dev-09-stop-button/1.1.0.toml), [1.2.0](prompts/development/dev-09-stop-button/1.2.0.toml) | implemented | 2026-10-01 | Add a Stop button for long-running jobs | A Stop button appears after 30 seconds, with confirmation; cancelling interrupts in-flight requests and retry waits, and completed steps stay cached for the next run. |
 | `dev-10-remove-samples` | [1.0.0](prompts/development/dev-10-remove-samples/1.0.0.toml), [1.1.0](prompts/development/dev-10-remove-samples/1.1.0.toml) | implemented | 2026-10-07 | Remove the bundled sample documents | The samples/ folder was deleted and the README line that referred to it was removed. |
 | `dev-11-input-sources` | [1.0.0](prompts/development/dev-11-input-sources/1.0.0.toml), [1.1.0](prompts/development/dev-11-input-sources/1.1.0.toml) | implemented | 2026-10-08 | Support file, folder and CLI inputs with per-file tracking | Release 1.1.0: a shared input collection, validation before processing, content or path deduplication, per-file status reporting, folder upload and the --check option. |
-| `dev-12-git-and-prompt-management` | [1.0.0](prompts/development/dev-12-git-and-prompt-management/1.0.0.toml) | implemented | 2026-10-08 | Add Git version control and prompt management | Release 1.2.0: tagged Git history, a hardened .gitignore, the versioned prompt catalog with its CLI, this development prompt history, and the README overhaul. |
+| `dev-12-git-and-prompt-management` | [1.0.0](prompts/development/dev-12-git-and-prompt-management/1.0.0.toml) | implemented | 2026-10-08 | Add Git version control and prompt management | Release 1.2.0: tagged Git history, a hardened .gitignore, the versioned prompt catalog with its CLI, this development prompt history, the README overhaul and release documentation. |
 | `dev-13-publish-to-github` | [1.0.0](prompts/development/dev-13-publish-to-github/1.0.0.toml), [1.1.0](prompts/development/dev-13-publish-to-github/1.1.0.toml) | implemented | 2026-10-08 | Publish the project to GitHub | Public repository github.com/Ranjit1407/specforge created; main and tags v1.0.0 to v1.2.0 pushed, and later commits pushed the same way. |
 | `dev-14-prompt-history-update` | [1.0.0](prompts/development/dev-14-prompt-history-update/1.0.0.toml), [1.1.0](prompts/development/dev-14-prompt-history-update/1.1.0.toml) | implemented | 2026-10-08 | Update the development prompt history | The reverted Hugging Face (Kimi-K3) request and the request that reverted it were removed and the history renumbered; the GitHub publishing request and the second cleanup request were added. |
 | `dev-15-frd-template` | [1.0.0](prompts/development/dev-15-frd-template/1.0.0.toml), [1.1.0](prompts/development/dev-15-frd-template/1.1.0.toml) | implemented | 2026-10-08 | Generate FRDs in the 21-section enterprise template | Release 2.0.0: the 21-section template, Specification Analyst, Access Analyst and Use Case Writer agents, template-scale priorities, FR/RBAR/UC/AS/DEP/NFR/OQ identifiers, merged open questions, traceability status and a server-rendered preview. |
 | `dev-16-ollama-fallback` | [1.0.0](prompts/development/dev-16-ollama-fallback/1.0.0.toml), [1.1.0](prompts/development/dev-16-ollama-fallback/1.1.0.toml), [1.2.0](prompts/development/dev-16-ollama-fallback/1.2.0.toml) | implemented | 2026-10-08 | Add a local Ollama fallback | Release 2.1.0: Ollama fallback after a failed round of OpenRouter models, a permanent switch when the quota is exhausted, Ollama-only mode, JSON mode, per-prompt context sizing and cancellable streaming. |
+| `dev-17-local-speed-context-resume` | [1.0.0](prompts/development/dev-17-local-speed-context-resume/1.0.0.toml) | implemented | 2026-11-02 | Faster local inference, context preservation and resumable runs | Checkpoint store (SQLAlchemy + Alembic, PostgreSQL or SQLite) for runs, stages, model requests and web jobs with Resume; fixed-context, no-thinking, schema-constrained Ollama requests; budget-sized hierarchical reading, section-aware chunking, project context in retrieval prompts and automatic duplicate merging; pytest suite and benchmarks/compare_frd.py. Fixes from the qwen3.5:4b benchmark: every schema field required (the model had skipped all citations and priorities), a cut-off JSON reply asked again with the free context, extractor notes and Refiner change logs no longer reported as open questions, same-title and rephrased copies merged, requirements that restate an out-of-scope item set aside as open questions, and Windows kept awake during a run. |
+| `dev-18-concise-frd` | [1.0.0](prompts/development/dev-18-concise-frd/1.0.0.toml) | implemented | 2026-11-14 | Concise FRD: nine sections, 5-15 pages, consolidated requirements | Nine sections (Introduction, Purpose and Scope, System Overview, Functional Requirements, Business Rules, Validation and Exception Handling, Input and Output Specifications, Assumptions and Dependencies, Open Questions). New Requirements Consolidator stage: per module, detailed requirements become capability-level FRs, business rules (BR) and validations (VR), with citations and priorities derived in code and nothing dropped silently. Access Analyst and Use Case Writer retired; default page limit 15. Decisions taken with the user: 8-section FRD only, consolidation over cutting detail, stop generating use cases and access rules, open questions as a short section 9. |
 
 #### Prompt version history
 
@@ -1074,18 +1293,29 @@ Every version of every prompt, newest first. Each version links to its file.
 | `scope_analyst` | [2.0.0](prompts/runtime/scope_analyst/2.0.0.toml) | 2026-10-08 | MAJOR: also returns user roles with responsibilities and access, named people with sign-off authority and contact details, and open questions; assumptions and constraints move to the specification analyst (FRD template (dev-15)). |
 | `scope_analyst` | [1.0.0](prompts/runtime/scope_analyst/1.0.0.toml) | 2026-10-01 | Initial version, moved unchanged from the source code into the prompt catalog. |
 | `specification_analyst` | [1.0.0](prompts/runtime/specification_analyst/1.0.0.toml) | 2026-10-08 | Initial version: captures the template's supporting sections from the whole material (FRD template (dev-15)). |
+| `requirements_extractor` | [2.2.0](prompts/runtime/requirements_extractor/2.2.0.toml) | 2026-11-03 | Out-of-scope items in the project context are excluded explicitly: small local models extracted roadmap features as requirements although the scope analysis listed them as out of scope, contradicting the scope section. agents.set_aside_out_of_scope() also guards this in code. |
+| `requirements_extractor` | [2.1.0](prompts/runtime/requirements_extractor/2.1.0.toml) | 2026-11-02 | Adds {project_context}: the project's purpose, scope, roles and modules from the scope analysis, so a prompt that sees only retrieved passages keeps the whole project in view (context preservation, dev-17). |
 | `requirements_extractor` | [2.0.0](prompts/runtime/requirements_extractor/2.0.0.toml) | 2026-10-08 | MAJOR: replies use the template priority scale with priority_basis (new {priority_rules} placeholder); duplicate statements and later clarifications are merged into one requirement citing every source; authorization conditions go into business rules (FRD template (dev-15)). |
 | `requirements_extractor` | [1.0.0](prompts/runtime/requirements_extractor/1.0.0.toml) | 2026-10-01 | Initial version, moved unchanged from the source code into the prompt catalog. |
+| `coverage_sweep` | [2.2.0](prompts/runtime/coverage_sweep/2.2.0.toml) | 2026-11-03 | Out-of-scope items in the project context are excluded explicitly: small local models extracted roadmap features as requirements although the scope analysis listed them as out of scope, contradicting the scope section. agents.set_aside_out_of_scope() also guards this in code. |
+| `coverage_sweep` | [2.1.0](prompts/runtime/coverage_sweep/2.1.0.toml) | 2026-11-02 | Adds {project_context}: the project's purpose, scope, roles and modules from the scope analysis, so a prompt that sees only retrieved passages keeps the whole project in view (context preservation, dev-17). |
 | `coverage_sweep` | [2.0.0](prompts/runtime/coverage_sweep/2.0.0.toml) | 2026-10-08 | MAJOR: replies use the template priority scale with priority_basis (new {priority_rules} placeholder) (FRD template (dev-15)). |
 | `coverage_sweep` | [1.0.0](prompts/runtime/coverage_sweep/1.0.0.toml) | 2026-10-01 | Initial version, moved unchanged from the source code into the prompt catalog. |
+| `reviewer` | [2.1.0](prompts/runtime/reviewer/2.1.0.toml) | 2026-11-02 | Adds {project_context}: the project's purpose, scope, roles and modules from the scope analysis, so a prompt that sees only retrieved passages keeps the whole project in view (context preservation, dev-17). |
 | `reviewer` | [2.0.0](prompts/runtime/reviewer/2.0.0.toml) | 2026-10-08 | MAJOR: open questions become objects with related requirement IDs, sources and owner, for the open-questions table; differently worded duplicates must be merged; unmeasurable acceptance criteria are flagged as issues (FRD template (dev-15)). |
 | `reviewer` | [1.0.0](prompts/runtime/reviewer/1.0.0.toml) | 2026-10-01 | Initial version, moved unchanged from the source code into the prompt catalog. |
+| `refiner` | [2.2.0](prompts/runtime/refiner/2.2.0.toml) | 2026-11-03 | notes are only for issues the sources cannot resolve, never a log of what was changed: small local models wrote change logs and source quotes there, and every note becomes an open question in the FRD. The example now shows notes empty. |
+| `refiner` | [2.1.0](prompts/runtime/refiner/2.1.0.toml) | 2026-11-02 | Adds {project_context}: the project's purpose, scope, roles and modules from the scope analysis, so a prompt that sees only retrieved passages keeps the whole project in view (context preservation, dev-17). |
 | `refiner` | [2.0.0](prompts/runtime/refiner/2.0.0.toml) | 2026-10-08 | MAJOR: replies use the template priority scale with priority_basis (new {priority_rules} placeholder) and FR-001 style IDs; conflicts must be explained, never resolved (FRD template (dev-15)). |
 | `refiner` | [1.0.0](prompts/runtime/refiner/1.0.0.toml) | 2026-10-01 | Initial version, moved unchanged from the source code into the prompt catalog. |
-| `access_analyst` | [1.0.0](prompts/runtime/access_analyst/1.0.0.toml) | 2026-10-08 | Initial version: produces the role-based access requirements (authorization rules only) and the role-based access matrix (FRD template (dev-15)). |
-| `use_case_writer` | [1.0.0](prompts/runtime/use_case_writer/1.0.0.toml) | 2026-10-08 | Initial version: expands the functional requirements into detailed use cases in the template's structure (FRD template (dev-15)). |
+| `requirements_consolidator` | [1.0.0](prompts/runtime/requirements_consolidator/1.0.0.toml) | 2026-11-14 | New in dev-18 (concise FRD): replaces the Access Analyst and Use Case Writer. Citations and priorities are derived in code from the covered requirements, so the model only refers to them by batch ID. |
 | `writer` | [2.0.0](prompts/runtime/writer/2.0.0.toml) | 2026-10-08 | MAJOR: writes the template's Objective, Overview and Purpose of the Initiative instead of an executive summary and module overviews (FRD template (dev-15)). |
 | `writer` | [1.0.0](prompts/runtime/writer/1.0.0.toml) | 2026-10-01 | Initial version, moved unchanged from the source code into the prompt catalog. |
+| `access_analyst` | [1.0.0](prompts/runtime/access_analyst/1.0.0.toml) | 2026-10-08 | Initial version: produces the role-based access requirements (authorization rules only) and the role-based access matrix (FRD template (dev-15)). |
+| `use_case_writer` | [1.1.0](prompts/runtime/use_case_writer/1.1.0.toml) | 2026-11-02 | Adds {project_context}: the project's purpose, scope, roles and modules from the scope analysis, so a prompt that sees only retrieved passages keeps the whole project in view (context preservation, dev-17). |
+| `use_case_writer` | [1.0.0](prompts/runtime/use_case_writer/1.0.0.toml) | 2026-10-08 | Initial version: expands the functional requirements into detailed use cases in the template's structure (FRD template (dev-15)). |
+| `document_consolidator` | [1.1.0](prompts/runtime/document_consolidator/1.1.0.toml) | 2026-11-03 | Adds {max_words}: each merged set of notes has a length target, an equal share of the analysts' context. Without it a small local model rewrote notes at full length, so the levels never shrank (18 sets became 17, then 17) and a large workbook could not be summarised. Similar points are now combined rather than dropped when the target is tight. |
+| `document_consolidator` | [1.0.0](prompts/runtime/document_consolidator/1.0.0.toml) | 2026-11-02 | New prompt: second level of the hierarchical reading of large document sets (context preservation, dev-17). |
 | `json_repair` | [1.0.0](prompts/runtime/json_repair/1.0.0.toml) | 2026-10-01 | Initial version, moved unchanged from the source code into the prompt catalog. |
 | `grounding` | [1.1.0](prompts/runtime/grounding/1.1.0.toml) | 2026-10-08 | Adds people to what must not be invented, asks to keep the sources' terminology, and requires conflicts to be reported as open questions instead of resolved silently (FRD template (dev-15)). |
 | `grounding` | [1.0.0](prompts/runtime/grounding/1.0.0.toml) | 2026-10-01 | Initial version, moved unchanged from the source code into the prompt catalog. |
@@ -1131,6 +1361,8 @@ Every version of every prompt, newest first. Each version links to its file.
 | `dev-16-ollama-fallback` | [1.2.0](prompts/development/dev-16-ollama-fallback/1.2.0.toml) | 2026-10-09 | Light edit of the 1.1.0 rewrite: adds a rejected API key as a trigger for switching to the local model, as implemented, and tightens the wording. |
 | `dev-16-ollama-fallback` | [1.1.0](prompts/development/dev-16-ollama-fallback/1.1.0.toml) | 2026-10-08 | Rewritten professionally with the same intent: defines when the fallback applies, the configuration, and how context limits, JSON output and cancellation must behave. |
 | `dev-16-ollama-fallback` | [1.0.0](prompts/development/dev-16-ollama-fallback/1.0.0.toml) | 2026-10-08 | Original request as written. |
+| `dev-17-local-speed-context-resume` | [1.0.0](prompts/development/dev-17-local-speed-context-resume/1.0.0.toml) | 2026-11-02 | Original request as written. |
+| `dev-18-concise-frd` | [1.0.0](prompts/development/dev-18-concise-frd/1.0.0.toml) | 2026-11-14 | Original request as written; it followed the question "do we need 21 frd?" about the 21-section template. |
 
 <!-- END GENERATED: prompt catalog -->
 

@@ -261,7 +261,8 @@ def readme_section() -> str:
     """The README catalog: tables for every prompt and version, full text only for the runtime prompts in use.
     Older versions and development prompts are linked to their files instead of repeated."""
     pipeline_order = ["document_reader", "scope_analyst", "specification_analyst", "requirements_extractor",
-                      "coverage_sweep", "reviewer", "refiner", "access_analyst", "use_case_writer", "writer"]
+                      "coverage_sweep", "reviewer", "refiner", "requirements_consolidator", "writer",
+                      "access_analyst", "use_case_writer"]
     runtime = sorted(latest("runtime"), key=lambda p: (
         p.kind != "template", pipeline_order.index(p.id) if p.id in pipeline_order else len(pipeline_order), p.id))
     development = sorted(latest("development"), key=lambda p: p.id)
