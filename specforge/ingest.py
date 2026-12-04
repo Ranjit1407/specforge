@@ -8,6 +8,8 @@ from datetime import date, datetime
 from pathlib import Path
 
 from docx import Document
+from docx.table import Table
+from docx.text.paragraph import Paragraph
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 from pypdf import PdfReader
@@ -42,6 +44,7 @@ class Chunk:
 class InputItem:
     path: Path
     record: SourceFile
+    sha256: str | None = None  # content hash from validation, reused for the run fingerprint
 
 
 @dataclass
@@ -139,7 +142,8 @@ def collect_inputs(inputs: list[Path], dedup: str = "content") -> InputCollectio
                 size = 0
             file_type = "Folder" if walk_error else SUPPORTED.get(suffix, suffix.lstrip(".").upper() or "Unknown")
             record = SourceFile(path=rel, type=file_type, size=size)
-            items.append(InputItem(path, record))
+            item = InputItem(path, record)
+            items.append(item)
             resolved = path.resolve()
 
             if walk_error:
@@ -151,6 +155,7 @@ def collect_inputs(inputs: list[Path], dedup: str = "content") -> InputCollectio
             else:
                 by_path[resolved] = rel
                 problem, sha = _check(path, suffix)
+                item.sha256 = sha
                 if problem:
                     record.status, record.reason = "failed", problem
                 elif dedup == "content" and sha in by_hash:
@@ -174,14 +179,30 @@ def _read(path: Path) -> list[tuple[int | None, str]]:
                 raise ValueError("password-protected PDF")
         return [(i, page.extract_text() or "") for i, page in enumerate(reader.pages, 1)]
     if suffix == ".docx":
-        doc = Document(path)
-        parts = [p.text for p in doc.paragraphs]
-        for table in doc.tables:
-            parts += [" | ".join(cell.text.strip() for cell in row.cells) for row in table.rows]
-        return [(None, "\n\n".join(parts))]
+        return [(None, _docx_text(Document(path)))]
     if suffix == ".xlsx":
         return _read_xlsx(path)
     return [(None, path.read_text(encoding="utf-8", errors="replace"))]
+
+
+def _docx_text(doc) -> str:
+    """The document body in reading order, tables where they appear, and headings as Markdown "#" lines so the
+    chunker can keep sections together and label each passage with its heading path."""
+    parts = []
+    for element in doc.element.body.iterchildren():
+        tag = element.tag.rsplit("}", 1)[-1]
+        if tag == "p":
+            para = Paragraph(element, doc)
+            text = para.text.strip()
+            if not text:
+                continue
+            style = (para.style.name if para.style is not None else "") or ""
+            level = 1 if style == "Title" else int(m.group(1)) if (m := re.match(r"Heading (\d)", style)) else 0
+            parts.append(f"{'#' * min(level, 6)} {text}" if level else text)
+        elif tag == "tbl":
+            table = Table(element, doc)
+            parts += [" | ".join(cell.text.strip() for cell in row.cells) for row in table.rows]
+    return "\n\n".join(parts)
 
 
 def _cell(value) -> str:
@@ -234,7 +255,8 @@ def _split(text: str, size: int, overlap: int) -> list[str]:
         words = para.split()
         if current and len(current) + len(words) > size:
             pieces.append(" ".join(current))
-            current = current[-overlap:]
+            # current[-0:] would keep every word, so an overlap of 0 must clear the list explicitly.
+            current = current[-overlap:] if overlap else []
         current.extend(words)
         while len(current) > size * 1.5:
             pieces.append(" ".join(current[:size]))
@@ -242,6 +264,51 @@ def _split(text: str, size: int, overlap: int) -> list[str]:
     if current:
         pieces.append(" ".join(current))
     return pieces
+
+
+HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+
+
+def _sections(text: str) -> list[tuple[str, str]]:
+    """Splits text at Markdown headings into (heading path, body) pairs, e.g. ("Billing > Refunds", "...")."""
+    path: list[tuple[int, str]] = []
+    sections, body, current = [], [], ""
+    for line in text.splitlines():
+        match = HEADING.match(line.strip())
+        if not match:
+            body.append(line)
+            continue
+        if any(b.strip() for b in body):
+            sections.append((current, "\n".join(body)))
+        body = []
+        level = len(match.group(1))
+        path = [p for p in path if p[0] < level] + [(level, match.group(2).strip())]
+        current = " > ".join(title for _, title in path)
+    if any(b.strip() for b in body):
+        sections.append((current, "\n".join(body)))
+    return sections
+
+
+def _split_sections(text: str, size: int, overlap: int) -> list[str]:
+    """Context-aware chunking. Passages never cross a section boundary and start with their heading path, so a
+    passage retrieved on its own still says where it belongs. Consecutive small sections share a passage, each
+    with its own label, instead of producing many tiny passages. Text without headings is split as before."""
+    sections = _sections(text)
+    if not any(path for path, _ in sections):
+        return _split(text, size, overlap)
+    labelled = [f"[Section: {path}] {piece}" if path else piece
+                for path, body in sections for piece in _split(body, size, overlap)]
+    merged: list[str] = []
+    merged_words = 0  # words in merged[-1], tracked so it is not re-split on every piece
+    for piece in labelled:
+        words = len(piece.split())
+        if merged and merged_words + words <= size:
+            merged[-1] = f"{merged[-1]} {piece}"
+            merged_words += words
+        else:
+            merged.append(piece)
+            merged_words = words
+    return merged
 
 
 def chunk_documents(collection: InputCollection, size: int, overlap: int) -> list[Chunk]:
@@ -253,7 +320,7 @@ def chunk_documents(collection: InputCollection, size: int, overlap: int) -> lis
         if record.status != "pending":
             continue
         try:
-            pieces = [(page, piece) for page, text in _read(item.path) for piece in _split(text, size, overlap)]
+            pieces = [(page, piece) for page, text in _read(item.path) for piece in _split_sections(text, size, overlap)]
         except Exception as e:
             record.status, record.reason = "failed", _describe(e, record.type)
             log.warning(f"Could not read {record.path}: {record.reason}")

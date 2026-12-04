@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,7 +19,8 @@ from . import __version__
 from .config import LLM_MODES, Settings
 from .ingest import SUPPORTED, is_hidden
 from .llm import Cancelled, LLMError
-from .pipeline import STAGES, build_frd
+from .pipeline import STAGES, build_frd, open_checkpoints
+from .store import RunBusy
 
 log = logging.getLogger(__name__)
 # Job progress is streamed from INFO records, whichever way the server was started.
@@ -50,6 +52,7 @@ class Job:
     created: float = field(default_factory=time.time)
     events: list[dict] = field(default_factory=list)
     cancel: threading.Event = field(default_factory=threading.Event)
+    run_id: str | None = None
 
     @property
     def out_dir(self) -> Path:
@@ -75,6 +78,7 @@ class JobLogHandler(logging.Handler):
             return
         if stage := getattr(record, "stage", None):
             self.job.stage = stage
+            _persist(self.job)
         self.job.emit(type="log", level=record.levelname.lower(), message=record.getMessage(), stage=self.job.stage,
                        source=record.name)
 
@@ -82,7 +86,55 @@ class JobLogHandler(logging.Handler):
 jobs: dict[str, Job] = {}
 # One job at a time: free-tier models are rate-limited per account, so parallel runs only slow each other down.
 executor = ThreadPoolExecutor(max_workers=1)
-app = FastAPI(title="SpecForge", version=__version__)
+INTERRUPTED = ("The server stopped while this job was running. Resume continues from the last completed step; "
+               "nothing that finished is repeated.")
+
+
+def _store():
+    return open_checkpoints(Settings())
+
+
+def _persist(job: Job) -> None:
+    """Saves the job's state so the job list, results and Resume survive a server restart."""
+    store = _store()
+    if store is None:
+        return
+    try:
+        store.save_job(job.id, run_id=job.run_id, title=job.title, prepared_by=job.prepared_by,
+                       llm_mode=job.llm_mode, files=job.files, status=job.status, stage=job.stage, error=job.error,
+                       created=job.created)
+    except Exception as e:  # the job itself must not fail because its record could not be saved
+        log.warning("Could not save job %s: %s", job.id, e)
+
+
+def _restore_jobs() -> None:
+    """Reloads jobs saved by earlier server processes. Jobs that were queued or running when the server stopped are
+    marked as failed; their checkpointed run is resumed with Resume or by uploading the same documents."""
+    store = _store()
+    if store is None:
+        return
+    recovered = store.recover_interrupted()
+    if recovered:
+        log.info("Marked %d interrupted run(s) as resumable", recovered)
+    for record in store.jobs():
+        if record.id in jobs:
+            continue
+        job = Job(id=record.id, title=record.title, files=list(record.files or []), prepared_by=record.prepared_by,
+                  llm_mode=record.llm_mode, status=record.status, stage=record.stage, error=record.error,
+                  created=record.created, run_id=record.run_id)
+        if job.status in ("queued", "running"):
+            job.status, job.error = "error", INTERRUPTED
+            _persist(job)
+        jobs[job.id] = job
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await asyncio.to_thread(_restore_jobs)
+    yield
+
+
+app = FastAPI(title="SpecForge", version=__version__, lifespan=lifespan)
 
 
 TERMINAL = ("done", "error", "cancelled")
@@ -96,14 +148,22 @@ def _run(job: Job) -> None:
     logging.getLogger("specforge").addHandler(handler)
     job.status = "running"
     job.emit(type="status", status="running")
+    _persist(job)
+
+    def linked(run_id: str) -> None:
+        job.run_id = run_id
+        _persist(job)
+
     try:
         # Top-level uploads are passed one by one so a dropped folder keeps its own name in file paths.
         inputs = sorted((RUNS / job.id / "inputs").iterdir())
         build_frd(inputs, job.out_dir, Settings(llm_mode=job.llm_mode), job.title or None, job.cancel,
-                  job.prepared_by or None)
+                  job.prepared_by or None, on_run=linked)
         job.status = "done"
     except Cancelled:
         log.info("Job %s stopped by the user", job.id)
+    except RunBusy as e:
+        job.status, job.error = "error", f"Not started: {e}."
     except ValueError as e:
         job.status, job.error = "error", str(e)
     except LLMError as e:
@@ -118,6 +178,7 @@ def _run(job: Job) -> None:
             job.status, job.error = "cancelled", None
         else:
             job.emit(type="status", status=job.status, error=job.error)
+        _persist(job)
 
 
 def _friendly(error: LLMError) -> str:
@@ -126,8 +187,14 @@ def _friendly(error: LLMError) -> str:
         return "The analysis service rejected the request. Check the service credentials in the server configuration."
     if "valid" in text and "JSON" in text:
         return "The analysis returned an incomplete result. Please try again."
+    if "tokens of context" in text:
+        return ("A request was too large for the local model's context window. Completed steps are saved; raise "
+                "OLLAMA_NUM_CTX in .env (if the GPU has room) or report this, then Resume.")
+    if "not reachable" in text or "Ollama" in text:
+        return ("The local model (Ollama) did not respond. Check that Ollama is running, then Resume: completed "
+                "steps are saved and are not repeated.")
     return ("The analysis service is at capacity right now. Completed steps are saved, "
-            "so trying again in a few minutes resumes where this run stopped.")
+            "so Resume in a few minutes continues where this run stopped.")
 
 
 # Names Windows cannot use for files or folders, whatever the extension.
@@ -157,7 +224,7 @@ def _safe_rel_path(name: str) -> Path | None:
 def _get(job_id: str) -> Job:
     job = jobs.get(job_id)
     if job is None:
-        raise HTTPException(404, "Job not found. It may have been lost when the server restarted.")
+        raise HTTPException(404, "Job not found.")
     return job
 
 
@@ -169,6 +236,7 @@ def index() -> FileResponse:
 @app.get("/api/config")
 def config() -> dict:
     return {"accept": sorted(SUPPORTED), "max_files": MAX_FILES, "max_file_mb": MAX_FILE_MB, "max_total_mb": MAX_TOTAL_MB,
+            "ollama_only": Settings().ollama_only,
             "stages": [{"name": name, "description": desc} for name, desc in STAGES]}
 
 
@@ -215,17 +283,39 @@ async def create_job(files: list[UploadFile] = File(...), paths: list[str] = For
     job = Job(id=job_id, title=title.strip()[:120], files=names, prepared_by=prepared_by.strip()[:120],
               llm_mode=llm_mode)
     jobs[job_id] = job
-    ahead = sum(j.status in ("queued", "running") for j in jobs.values()) - 1
-    job.emit(type="status", status="queued", ahead=ahead)
-    executor.submit(_run, job)
+    _enqueue(job)
     return {"id": job_id}
+
+
+def _enqueue(job: Job) -> None:
+    ahead = sum(j.status in ("queued", "running") for j in jobs.values() if j is not job)
+    job.emit(type="status", status="queued", ahead=ahead)
+    _persist(job)
+    executor.submit(_run, job)
+
+
+@app.post("/api/jobs/{job_id}/resume")
+def resume_job(job_id: str) -> dict:
+    """Runs a failed, stopped or interrupted job again from its saved inputs. Completed stages and model requests
+    are restored from the checkpoints, so only the unfinished work runs."""
+    job = _get(job_id)
+    if job.status not in ("error", "cancelled"):
+        raise HTTPException(409, "Only a failed or stopped job can be resumed.")
+    if not (RUNS / job.id / "inputs").is_dir():
+        raise HTTPException(410, "This job's uploaded files are no longer on the server; upload them again.")
+    job.status, job.error, job.stage = "queued", None, 0
+    job.cancel = threading.Event()
+    job.events = []
+    _enqueue(job)
+    return {"id": job.id}
 
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str) -> dict:
     job = _get(job_id)
     result = {"id": job.id, "title": job.title, "files": job.files, "status": job.status, "stage": job.stage,
-              "error": job.error, "created": job.created}
+              "error": job.error, "created": job.created,
+              "resumable": job.status in ("error", "cancelled") and (RUNS / job.id / "inputs").is_dir()}
     if job.status == "done":
         result["frd"] = json.loads((job.out_dir / "frd.json").read_text(encoding="utf-8"))
         result["preview"] = (job.out_dir / "preview.html").read_text(encoding="utf-8")
@@ -248,6 +338,10 @@ async def job_events(job_id: str, request: Request) -> StreamingResponse:
                 yield f"id: {i}\ndata: {json.dumps(job.events[i])}\n\n"
                 i += 1
             if job.status in TERMINAL:
+                # The job may have ended before this connection, or before a server restart (which leaves its event
+                # list empty): always end with its final status, so the page leaves its progress view instead of
+                # reconnecting forever. No id, so a reconnect does not skip events.
+                yield f"data: {json.dumps({'type': 'status', 'status': job.status, 'error': job.error})}\n\n"
                 break
             await asyncio.sleep(0.4)
 
@@ -263,7 +357,9 @@ def cancel_job(job_id: str) -> dict:
         job.cancel.set()
         job.status = "cancelled"
         job.emit(type="status", status="cancelled")
-    return {"status": job.status}
+        _persist(job)
+    # A job that already ended (finished, failed, or interrupted by a server restart) is reported as it is.
+    return {"status": job.status, "error": job.error}
 
 
 @app.get("/api/jobs/{job_id}/download/{fmt}")

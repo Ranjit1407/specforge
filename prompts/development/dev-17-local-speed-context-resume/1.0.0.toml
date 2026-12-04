@@ -1,0 +1,132 @@
+id = "dev-17-local-speed-context-resume"
+version = "1.0.0"
+title = "Faster local inference, context preservation and resumable runs"
+kind = "development"
+status = "implemented"
+date = "2026-11-02"
+purpose = "Make Ollama-only runs fast on a 6 GB laptop GPU, keep the main context of large document sets through every stage, and resume failed or interrupted runs from checkpoints in PostgreSQL instead of starting over."
+outcome = "Checkpoint store (SQLAlchemy + Alembic, PostgreSQL or SQLite) for runs, stages, model requests and web jobs with Resume; fixed-context, no-thinking, schema-constrained Ollama requests; budget-sized hierarchical reading, section-aware chunking, project context in retrieval prompts and automatic duplicate merging; pytest suite and benchmarks/compare_frd.py. Fixes from the qwen3.5:4b benchmark: every schema field required (the model had skipped all citations and priorities), a cut-off JSON reply asked again with the free context, extractor notes and Refiner change logs no longer reported as open questions, same-title and rephrased copies merged, requirements that restate an out-of-scope item set aside as open questions, and Windows kept awake during a run."
+changes = "Original request as written."
+
+template = '''
+Act as a Senior AI Engineer specializing in LLM optimization, RAG pipelines, FastAPI, Ollama, and fault-tolerant distributed processing.
+I want you to analyze and optimize my existing FRD (Functional Requirements Document) Generator project.
+Primary Objectives
+1. Optimize LLM Response Speed
+
+* Analyze the existing Ollama model and identify bottlenecks.
+* Recommend and integrate an appropriate lightweight model for my hardware.
+* Target hardware: NVIDIA RTX 4050 Laptop GPU (6GB VRAM), 16GB RAM, Intel i5-13420H.
+* Consider Qwen 3.5 4B or other suitable models, but benchmark before deciding.
+* Optimize prompts by eliminating redundant instructions without sacrificing output quality.
+* Reduce unnecessary LLM calls wherever possible.
+* Implement asynchronous and parallel processing where appropriate.
+* Optimize token generation, context length, temperature, and other inference parameters.
+* Maintain the accuracy, completeness, and quality of generated FRDs.
+
+2. Preserve Main Context During Long Document Processing
+Currently, when processing large uploaded documents, the model may lose important context.
+Implement:
+
+* Hierarchical document summarization.
+* Section-wise document processing.
+* Persistent document-level context and project summaries.
+* Context-aware chunking with appropriate overlap.
+* RAG-based retrieval of relevant chunks during subsequent stages.
+* Context preservation across extraction, review, refinement, and final FRD generation.
+* Avoid repeatedly passing the entire document to the LLM.
+* Ensure requirements are not lost, duplicated, contradicted, or disconnected from their original context.
+
+The generated FRD must retain the original document's critical business logic, functional requirements, non-functional requirements, constraints, dependencies, workflows, and domain terminology.
+3. Implement Failure Recovery and Resumable Processing
+Currently, if processing fails midway and the user uploads the same document again, the pipeline restarts from the beginning.
+I want proper checkpoint-based resumability.
+Implement the following:
+
+* Generate a SHA-256 hash of the uploaded document.
+* Identify previously processed documents using their content hash.
+* Persist processing state and outputs after every successfully completed stage and batch.
+* Track the status of individual stages and batches in PostgreSQL.
+* Resume processing from the last successfully completed checkpoint when the same document is uploaded again.
+* Skip completed stages and batches instead of repeating expensive LLM calls.
+* Retry only failed or incomplete tasks.
+* Implement retry mechanisms with exponential backoff.
+* Prevent duplicate requirements and duplicate database records during retries.
+* Handle application restarts, server crashes, timeouts, and interrupted Ollama requests.
+* Ensure checkpoint updates and result persistence are transactionally safe.
+* Allow users to resume failed processing without losing previously generated results.
+
+4. Recommended Processing Architecture
+Evaluate and optimize the existing architecture. Consider this workflow:
+Document Upload
+→ SHA-256 Deduplication
+→ Text Extraction
+→ Document Chunking
+→ Contextual Summarization
+→ Requirement Extraction
+→ Validation
+→ Review
+→ Refinement
+→ Final FRD Generation
+Each stage must have:
+
+* A persistent execution status.
+* Input and output references.
+* A checkpoint.
+* Retry and recovery support.
+* Logging and execution time tracking.
+
+Suggested statuses:
+PENDING, IN_PROGRESS, COMPLETED, FAILED, RETRYING.
+5. Technical Constraints
+My existing project uses:
+
+* FastAPI
+* Python
+* Ollama for locally hosted LLM inference
+* PostgreSQL
+* SQLAlchemy
+* Pydantic
+* Celery and Redis (if already integrated)
+* Existing document ingestion and FRD generation pipeline
+
+Do not unnecessarily replace my existing technologies or rewrite the entire project.
+Implementation Instructions
+
+1. First inspect the entire existing codebase and understand the architecture.
+2. Identify the current LLM model, prompts, pipeline stages, database schema, task execution, and failure-handling mechanisms.
+3. Identify the root causes of slow inference, context loss, and processing restarts.
+4. Propose a concise implementation plan with the files that need modification.
+5. Implement the optimizations directly in the existing codebase.
+6. Preserve existing APIs, frontend functionality, database compatibility, and FRD output structure wherever possible.
+7. Add database migrations if required.
+8. Implement robust error handling, checkpointing, logging, and recovery.
+9. Test normal execution, interrupted execution, duplicate uploads, partial failures, and resume behavior.
+10. Benchmark the existing model against the proposed model using representative FRD documents.
+
+Important Requirements
+
+* Do not remove existing features.
+* Do not compromise FRD quality for speed.
+* Do not truncate context blindly to fit the model.
+* Do not restart completed stages when a failure occurs.
+* Do not hardcode model-specific assumptions throughout the codebase.
+* Use configurable model names and inference parameters through environment variables.
+* Avoid unnecessary code duplication.
+* Explain important architectural decisions.
+* Make actual code changes rather than merely providing suggestions.
+* Do not claim that something is implemented unless it has been verified.
+
+Expected Deliverables
+
+1. Optimized Ollama configuration.
+2. Improved prompts and context management.
+3. Efficient document processing and RAG.
+4. Persistent checkpoint and resume mechanism.
+5. Database schema changes and migrations if needed.
+6. Updated pipeline and task execution logic.
+7. Tests for recovery, idempotency, and performance.
+8. Before-and-after performance comparison.
+9. Documentation of changed files, configuration, and setup instructions.
+
+Start by inspecting my codebase. Identify the bottlenecks first, then implement the changes incrementally while preserving the existing functionality.'''

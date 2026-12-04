@@ -1,0 +1,92 @@
+id = "dev-18-concise-frd"
+version = "1.0.0"
+title = "Concise FRD: nine sections, 5-15 pages, consolidated requirements"
+kind = "development"
+status = "implemented"
+date = "2026-11-14"
+purpose = "Replace the 21-section enterprise template, which produced 3,572 pages (429 condensed) from one 986-row message specification, with a concise business-focused FRD that keeps every rule traceable."
+outcome = "Nine sections (Introduction, Purpose and Scope, System Overview, Functional Requirements, Business Rules, Validation and Exception Handling, Input and Output Specifications, Assumptions and Dependencies, Open Questions). New Requirements Consolidator stage: per module, detailed requirements become capability-level FRs, business rules (BR) and validations (VR), with citations and priorities derived in code and nothing dropped silently. Access Analyst and Use Case Writer retired; default page limit 15. Decisions taken with the user: 8-section FRD only, consolidation over cutting detail, stop generating use cases and access rules, open questions as a short section 9."
+changes = "Original request as written; it followed the question \"do we need 21 frd?\" about the 21-section template."
+
+template = '''
+Act as a senior Business Analyst responsible for preparing professional Functional Requirements Documents (FRDs).
+
+Your objective is to generate a concise, structured, and complete FRD that captures all essential business and functional requirements without unnecessary documentation.
+
+### Strict Guidelines
+
+1. **Keep It Concise**
+   - Avoid creating unnecessarily lengthy documents.
+   - Do not generate hundreds of pages.
+   - Keep the FRD within a reasonable page limit (ideally 5–15 pages, depending on complexity).
+   - Prioritize relevant information over document length.
+
+2. **Preserve Business Context**
+   - Understand the source document and its business requirements before generating the FRD.
+   - Do not remove, modify, or assume critical business rules.
+   - Preserve the original meaning and intent of every requirement.
+
+3. **Functional Requirements**
+   - Include only relevant functional requirements.
+   - Assign unique requirement IDs (FR-001, FR-002, etc.).
+   - Clearly describe system behaviour, inputs, processing, outputs, and expected results.
+   - Avoid repeating the same requirement in multiple sections.
+
+4. **Business Rules**
+   - Capture all relevant business rules.
+   - Maintain conditions, validations, thresholds, exceptions, and decision logic accurately.
+   - Do not invent missing business rules.
+
+5. **Validation and Exception Handling**
+   - Document essential field validations, business validations, error scenarios, and exception handling.
+   - Avoid documenting obvious or irrelevant validations.
+
+6. **Document Structure**
+
+   Use the following structure only where applicable:
+
+   - 1. Introduction
+   - 2. Purpose and Scope
+   - 3. System Overview
+   - 4. Functional Requirements
+   - 5. Business Rules
+   - 6. Validation and Exception Handling
+   - 7. Input and Output Specifications
+   - 8. Assumptions and Dependencies
+
+   Do not add unnecessary sections or duplicate information.
+
+7. **Formatting**
+   - Use professional business documentation language.
+   - Prefer concise paragraphs, bullet points, and tables.
+   - Use tables for functional requirements and business rules wherever appropriate.
+   - Avoid lengthy theoretical explanations.
+   - Maintain consistent numbering and formatting.
+
+8. **Avoid Unnecessary Content**
+   - Do not include generic software explanations.
+   - Do not add redundant introductions or conclusions.
+   - Do not repeat information already documented.
+   - Do not include implementation-level technical details unless explicitly required by the business requirement.
+
+9. **Accuracy**
+   - Do not fabricate requirements, workflows, validations, or assumptions.
+   - Clearly identify missing or ambiguous information as an open question.
+   - Ensure every requirement is traceable to the source document.
+
+### Final Quality Check
+
+Before generating the final FRD:
+- Verify that all important source requirements are covered.
+- Check for duplicate requirements.
+- Check that business logic and validation conditions are preserved.
+- Ensure requirement IDs are unique and sequential.
+- Remove unnecessary explanations and repetitive content.
+- Ensure the document is readable, professional, and implementation-ready.
+
+### Final Objective
+
+Generate a high-quality, business-focused FRD that is complete but not unnecessarily lengthy.
+
+**Prioritize requirement accuracy, clarity, traceability, and conciseness. Do not increase document length simply to make it appear more comprehensive.**
+'''

@@ -11,3 +11,6 @@ rich>=13.7
 fastapi>=0.115
 uvicorn>=0.30
 python-multipart>=0.0.9
+sqlalchemy>=2.0
+psycopg[binary]>=3.2
+alembic>=1.13

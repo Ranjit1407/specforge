@@ -43,7 +43,6 @@ class Sourced(BaseModel):
     sources: TextList = Field(default_factory=list)
 
 
-
 class Prioritised(Sourced):
     priority: Priority = "To be confirmed"
     priority_basis: Text = ""  # the source wording the priority was taken from
@@ -82,7 +81,6 @@ class OpenQuestion(Sourced):
     related_requirements: TextList = Field(default_factory=list)
     owner: Text = ""
     status: Text = "Open"
-
 
 
 class ProjectContext(BaseModel):
@@ -160,54 +158,65 @@ class Requirement(Prioritised):
     notes: TextList = Field(default_factory=list)
 
 
-
 class RequirementList(BaseModel):
     requirements: list[Requirement] = Field(default_factory=list)
 
 
-class AccessRequirement(Prioritised):
+class BusinessRule(Sourced):
+    """A condition, threshold, decision or exception rule, kept with its exact values (FRD section 5)."""
     id: Text = ""
-    requirement: Text
-    module: Text = ""
-    acceptance_criteria: TextList = Field(default_factory=list)
+    rule: Text
+    requirements: TextList = Field(default_factory=list)  # IDs of the functional requirements it constrains
 
 
-class AccessEntry(Sourced):
-    role: Text
-    scope: Text = ""
-    allowed_actions: TextList = Field(default_factory=list)
-    restrictions: TextList = Field(default_factory=list)
-
-
-class AccessModel(BaseModel):
-    access_requirements: list[AccessRequirement] = Field(default_factory=list)
-    matrix: list[AccessEntry] = Field(default_factory=list)
-    open_questions: list[OpenQuestion] = Field(default_factory=list)
-
-
-class UseCase(Sourced):
+class ValidationRule(Sourced):
+    """A field or business validation and what happens when it fails (FRD section 6)."""
     id: Text = ""
-    name: Text
-    module: Text = ""
-    user_story: Text = ""
-    roles: TextList = Field(default_factory=list)
-    preconditions: TextList = Field(default_factory=list)
-    actions: TextList = Field(default_factory=list)
-    business_rules: TextList = Field(default_factory=list)
-    expected_result: Text = ""
-    exceptions: TextList = Field(default_factory=list)
+    check: Text
+    on_failure: Text = ""  # the error or exception handling the sources state; empty when they are silent
     requirements: TextList = Field(default_factory=list)
 
 
-class UseCaseList(BaseModel):
-    use_cases: list[UseCase] = Field(default_factory=list)
+# What the Requirements Consolidator returns for one batch of detailed requirements. Every item names the detailed
+# requirements it covers by their batch IDs (R1, R2, ...); citations and priorities are derived from those in code, so
+# the model never writes excerpt IDs here. `covers` is the last field of each, so it is written after the content.
+
+class ConsolidatedRequirement(BaseModel):
+    title: Text
+    description: Text
+    inputs: TextList = Field(default_factory=list)
+    outputs: TextList = Field(default_factory=list)
+    expected_results: TextList = Field(default_factory=list)
+    covers: TextList = Field(default_factory=list)
+
+
+class ConsolidatedRule(BaseModel):
+    rule: Text
+    covers: TextList = Field(default_factory=list)
+
+
+class ConsolidatedValidation(BaseModel):
+    check: Text
+    on_failure: Text = ""
+    covers: TextList = Field(default_factory=list)
+
+
+class ConsolidatedQuestion(BaseModel):
+    question: Text
+    covers: TextList = Field(default_factory=list)
+
+
+class Consolidation(BaseModel):
+    requirements: list[ConsolidatedRequirement] = Field(default_factory=list)
+    business_rules: list[ConsolidatedRule] = Field(default_factory=list)
+    validations: list[ConsolidatedValidation] = Field(default_factory=list)
+    open_questions: list[ConsolidatedQuestion] = Field(default_factory=list)
 
 
 class Merge(BaseModel):
     keep: Text
     drop: TextList
     reason: Text = ""
-
 
 
 class Issue(BaseModel):
@@ -258,8 +267,8 @@ class FRD(BaseModel):
     summary: Summary
     specification: Specification
     requirements: list[Requirement]
-    access: AccessModel
-    use_cases: list[UseCase]
+    business_rules: list[BusinessRule] = Field(default_factory=list)
+    validations: list[ValidationRule] = Field(default_factory=list)
     open_questions: list[OpenQuestion]
     sources: dict[str, str]
     files: list[SourceFile] = Field(default_factory=list)

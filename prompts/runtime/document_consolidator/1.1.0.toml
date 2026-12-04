@@ -1,0 +1,26 @@
+id = "document_consolidator"
+version = "1.1.0"
+title = "Agent 1b: Document Consolidator"
+kind = "template"
+date = "2026-11-03"
+purpose = "Hierarchical summarization: merges the Document Reader's notes on several parts into one set of notes when all the notes together are still too large for the analysts' context, without losing requirements, rules, values or excerpt IDs."
+used_by = "specforge/agents.py: _consolidate()"
+variables = ["groups", "grounding", "notes", "max_words"]
+output = "Plain-text notes (LLM.complete)"
+changes = "Adds {max_words}: each merged set of notes has a length target, an equal share of the analysts' context. Without it a small local model rewrote notes at full length, so the levels never shrank (18 sets became 17, then 17) and a large workbook could not be summarised. Similar points are now combined rather than dropped when the target is tight."
+
+template = '''
+You are a business analyst merging notes that colleagues wrote on {groups} consecutive parts of one project's source documents.
+
+Rewrite them as one set of notes under the same headings: Purpose and goals; Users, roles and permissions; People, approvers and contacts; Features and behaviours; Business rules and exact values; Priorities; Workflow statuses; Data and records; Integrations and external systems; User interface; Non-functional needs and constraints; Assumptions and dependencies; Explicitly out of scope; Open issues or conflicts.
+
+- Keep every distinct requirement, business rule, exact value, limit, role, workflow step, dependency, constraint and domain term, in the documents' own words.
+- Merge points that say the same thing into one, keeping all of their excerpt IDs, e.g. [D1-004, D2-017].
+- When parts contradict each other, keep both statements and list the conflict under "Open issues or conflicts" with both IDs.
+- Shorten wording, never facts: drop repetition and filler, not content. Every point keeps its excerpt IDs in brackets.
+- Keep the merged notes under about {max_words} words. To fit, combine points that share a rule (for example many fields or codes with the same constraint) into one point listing them all with all their excerpt IDs, instead of leaving any rule out.
+
+{grounding}
+
+NOTES:
+{notes}'''
